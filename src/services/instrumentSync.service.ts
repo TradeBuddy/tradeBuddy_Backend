@@ -1,0 +1,212 @@
+import { clearOptionChainCaches } from "./optionChain.service.js";
+/**
+ * Syncs the Instrument table from Upstox's published instrument master
+ * file. Run manually via `npm run seed:instruments`, and periodically by
+ * server.ts (contracts expire and new ones list regularly, so this isn't a
+ * one-time thing) - see instrumentSyncIntervalMs in config/env.ts.
+ */
+import { gunzipSync } from "node:zlib";
+import axios from "axios";
+import type { InstrumentType, OptionType } from "@prisma/client";
+import { prisma } from "../config/database.js";
+import { logger } from "../utils/logger.js";
+
+const INSTRUMENT_MASTER_URL =
+  "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz";
+
+// The tracked indices (SENSEX trades on BSE: BSE_INDEX|SENSEX, options on BSE_FO), plus the full current NIFTY 50 constituent list
+// (50 stocks, sourced from NSE/niftyindices.com - re-verify periodically,
+// since index rebalancing and corporate actions change these tickers, e.g.
+// Tata Motors' demerger changed its NIFTY-included ticker to TMPV).
+const TRACKED_UNDERLYINGS = [
+  "NIFTY",
+  "BANKNIFTY",
+  "FINNIFTY",
+  "SENSEX",
+  // Not a stock/index we display in the watchlist, but a required input for
+  // the market regime engine's volatility classification (Phase 2).
+  "INDIA VIX",
+  "ADANIENT",
+  "ADANIPORTS",
+  "APOLLOHOSP",
+  "ASIANPAINT",
+  "AXISBANK",
+  "BAJAJ-AUTO",
+  "BAJFINANCE",
+  "BAJAJFINSV",
+  "BEL",
+  "BHARTIARTL",
+  "CIPLA",
+  "COALINDIA",
+  "DRREDDY",
+  "EICHERMOT",
+  "ETERNAL",
+  "GRASIM",
+  "HCLTECH",
+  "HDFCBANK",
+  "HDFCLIFE",
+  "HINDALCO",
+  "HINDUNILVR",
+  "ICICIBANK",
+  "INDIGO",
+  "INFY",
+  "ITC",
+  "JIOFIN",
+  "JSWSTEEL",
+  "KOTAKBANK",
+  "LT",
+  "M&M",
+  "MARUTI",
+  "MAXHEALTH",
+  "NESTLEIND",
+  "NTPC",
+  "ONGC",
+  "POWERGRID",
+  "RELIANCE",
+  "SBILIFE",
+  "SHRIRAMFIN",
+  "SBIN",
+  "SUNPHARMA",
+  "TCS",
+  "TATACONSUM",
+  "TMPV",
+  "TATASTEEL",
+  "TECHM",
+  "TITAN",
+  "TRENT",
+  "ULTRACEMCO",
+  "WIPRO",
+];
+
+interface UpstoxInstrumentMasterEntry {
+  instrument_key: string;
+  exchange: string;
+  trading_symbol: string;
+  name: string;
+  instrument_type: string;
+  segment: string;
+  expiry?: number;
+  strike_price?: number;
+  lot_size?: number;
+  tick_size?: number;
+}
+
+function mapInstrumentType(entry: UpstoxInstrumentMasterEntry): InstrumentType | null {
+  if (entry.instrument_type === "EQ") return "EQUITY";
+  if (entry.instrument_type === "FUT") return "FUTURE";
+  if (entry.instrument_type === "CE" || entry.instrument_type === "PE") return "OPTION";
+  if (entry.segment?.includes("INDEX")) return "INDEX";
+  return null;
+}
+
+/**
+ * EQUITY/INDEX trading symbols are the ticker itself, so they must match
+ * exactly - `startsWith` would also match unrelated instruments whose
+ * ticker happens to begin with a tracked name (e.g. the "NIFTYBEES" ETF,
+ * "ITCHOTELS", "LTFOODS" all start with a tracked symbol but aren't it).
+ *
+ * FUTURE/OPTION trading symbols legitimately embed the underlying plus
+ * expiry/strike/CE-PE, space-delimited (e.g. "NIFTY 24200 CE 15 SEP 26"),
+ * so those need a prefix match to identify which underlying a contract
+ * belongs to - but a bare `startsWith` still isn't safe: "NIFTY FPI 150"
+ * (a *different*, real NSE index) has options named
+ * "NIFTYFPI 1300 CE 29 SEP 26", which also starts with the literal string
+ * "NIFTY". Requiring the underlying to be followed by a space closes that
+ * gap without losing genuine matches.
+ */
+function findUnderlying(
+  entry: UpstoxInstrumentMasterEntry,
+  instrumentType: InstrumentType
+): string | undefined {
+  if (instrumentType === "EQUITY" || instrumentType === "INDEX") {
+    return TRACKED_UNDERLYINGS.find((symbol) => entry.trading_symbol === symbol);
+  }
+
+  return TRACKED_UNDERLYINGS.find((symbol) => entry.trading_symbol.startsWith(`${symbol} `));
+}
+
+export interface InstrumentSyncResult {
+  fetchedTotal: number;
+  matchedCount: number;
+}
+
+/**
+ * Downloads the current instrument master, upserts every matching row as
+ * active, and deactivates every previously-managed row that is no longer
+ * present (an expired option/future, a delisted stock). Deactivating first
+ * and letting the upsert re-activate is simpler and safer than diffing key
+ * sets, since every row this app manages comes from this same fetch.
+ */
+export async function syncInstruments(): Promise<InstrumentSyncResult> {
+  logger.info(`Downloading Upstox instrument master from ${INSTRUMENT_MASTER_URL}`);
+
+  const response = await axios.get<Buffer>(INSTRUMENT_MASTER_URL, {
+    responseType: "arraybuffer",
+    timeout: 60_000,
+  });
+
+  const json = gunzipSync(response.data).toString("utf-8");
+  const entries = JSON.parse(json) as UpstoxInstrumentMasterEntry[];
+
+  const classified = entries
+    .map((entry) => {
+      const instrumentType = mapInstrumentType(entry);
+      if (!instrumentType) return null;
+
+      const underlying = findUnderlying(entry, instrumentType);
+      if (!underlying) return null;
+
+      return { entry, instrumentType, underlying };
+    })
+    .filter(
+      (
+        row
+      ): row is { entry: UpstoxInstrumentMasterEntry; instrumentType: InstrumentType; underlying: string } =>
+        row !== null
+    );
+
+  logger.info({ matched: classified.length, total: entries.length }, "Filtered instrument master");
+
+  const rows = classified.map(({ entry, instrumentType, underlying }) => ({
+    instrumentKey: entry.instrument_key,
+    symbol: entry.trading_symbol,
+    name: entry.name,
+    exchange: entry.exchange,
+    instrumentType,
+    underlyingSymbol: underlying,
+    expiry: entry.expiry ? new Date(entry.expiry) : null,
+    strike: entry.strike_price ? entry.strike_price : null,
+    optionType: (entry.instrument_type === "CE" || entry.instrument_type === "PE"
+      ? entry.instrument_type
+      : null) as OptionType | null,
+    lotSize: entry.lot_size ?? 1,
+    tickSize: entry.tick_size ?? 0.05,
+    isActive: true,
+  }));
+
+  // Deactivate everything we manage first; the upserts below re-activate
+  // whatever is still genuinely listed.
+  await prisma.instrument.updateMany({ data: { isActive: false } });
+
+  const BATCH_SIZE = 500;
+
+  for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+    const batch = rows.slice(i, i + BATCH_SIZE);
+
+    await prisma.$transaction(
+      batch.map((row) =>
+        prisma.instrument.upsert({
+          where: { instrumentKey: row.instrumentKey },
+          create: row,
+          update: row,
+        })
+      )
+    );
+  }
+
+  logger.info({ count: rows.length }, "Instrument sync complete");
+
+  // New/expired contracts: drop cached chain instrument lists.
+  clearOptionChainCaches();
+  return { fetchedTotal: entries.length, matchedCount: rows.length };
+}

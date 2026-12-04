@@ -1,0 +1,1646 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum InstrumentType {
+  INDEX
+  EQUITY
+  FUTURE
+  OPTION
+}
+
+enum OptionType {
+  CE
+  PE
+}
+
+enum BrokerConnectionStatus {
+  CONNECTED
+  DISCONNECTED
+  EXPIRED
+}
+
+enum PositionSide {
+  LONG
+  SHORT
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum OnboardingStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  COMPLETED
+}
+
+enum OnboardingStep {
+  WELCOME
+  SUBSCRIPTION
+  UPSTOX_CONNECTION
+  SETTINGS
+  COMPLETED
+}
+
+// Phase 4 personalization - how a strategy's cost/upside shape is
+// classified (see strategy.service.ts's STRATEGY_RISK_CLASS), not a claim
+// about unlimited downside: this system never writes naked/uncovered
+// legs, so every strategy already has a capped max loss for the buyer.
+enum RiskLevel {
+  CONSERVATIVE
+  MODERATE
+  AGGRESSIVE
+}
+
+// How the user trades/invests (holding horizon + style). Drives the
+// frontend's default chart timeframe and buy/sell recommendation, and the
+// radar's per-user expiry/strategy rules - see traderProfile.ts.
+enum TraderType {
+  LONG_TERM_INVESTOR
+  SHORT_TERM_INVESTOR
+  SWING_TRADER
+  INTRADAY_TRADER
+  SCALPER
+  OPTIONS_TRADER
+  CONSERVATIVE_INVESTOR
+  POSITIONAL_TRADER
+}
+
+enum EventRiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+// PRD §32's "personalize explanation complexity" - how much options-market
+// background QuantPilot.AI assumes the reader already has (aiExplanation.service.ts).
+enum ExplanationDetailLevel {
+  SIMPLE
+  STANDARD
+  DETAILED
+}
+
+enum MarketEventCategory {
+  RBI_POLICY
+  UNION_BUDGET
+  INFLATION_DATA
+  GDP
+  IIP
+  ELECTIONS
+  GOVERNMENT_ANNOUNCEMENT
+  SEBI_ANNOUNCEMENT
+  EXCHANGE_OPERATIONAL
+  CORPORATE_RESULTS
+  US_FED
+  US_CPI
+  US_EMPLOYMENT
+  CRUDE_OIL
+  GEOPOLITICAL
+  CENTRAL_BANK_OTHER
+  OTHER
+}
+
+enum OpportunityStatus {
+  EMERGING
+  WATCH
+  READY
+  WEAKENING
+  DECAYING
+  PAUSED
+  INVALIDATED
+  EXPIRED
+}
+
+enum OutcomeStatus {
+  PENDING
+  WIN
+  LOSS
+  EXPIRED
+  INVALIDATED
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String?
+  role         Role     @default(USER)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Phase 4 personalization inputs - see scoring.service.ts.
+  // preferredStrategies holds StrategyType values as strings; empty = no filter.
+  riskLevel               RiskLevel              @default(MODERATE)
+  /// Null = not chosen yet - no trader-type rules apply.
+  traderType              TraderType?
+  preferredStrategies     String[]               @default([])
+  preferredMarkets        String[]               @default([])
+  minConfidence           Int                    @default(0)
+  maxRisk                 RiskLevel              @default(AGGRESSIVE)
+  notifyReadyOpportunity  Boolean                @default(true)
+  notifyStatusChanged     Boolean                @default(true)
+  notifyConfidenceDropped Boolean                @default(true)
+  notifyHighEventRisk     Boolean                @default(true)
+  // PRD §32's "personalize explanation complexity" - read by
+  // aiExplanation.service.ts to adjust QuantPilot.AI's system prompt.
+  explanationDetail       ExplanationDetailLevel @default(STANDARD)
+  // Radar spec §9: sizing respects the user's own capital. Null = not
+  // provided - sizing then falls back to the risk-level loss limit alone.
+  accountCapital          Float?
+  /// Max loss on one trade as % of accountCapital (1 = 1%).
+  maxRiskPerTradePercent  Float                  @default(1)
+
+  // PRD §33: explicit record that the user has seen and accepted the
+  // "decision-support, not investment advice" disclaimer - a real
+  // compliance artifact, not just UI copy. auth.middleware.ts does not
+  // enforce this server-side (so it can't lock a user out of their own
+  // account); the frontend gate in App.tsx is what actually blocks access
+  // until this is set.
+  hasAcknowledgedRisk Boolean   @default(false)
+  riskAcknowledgedAt  DateTime?
+
+  onboardingStatus   OnboardingStatus @default(NOT_STARTED)
+  onboardingStep     OnboardingStep   @default(WELCOME)
+  subscriptionStatus String           @default("NONE")
+  subscriptionPlanId String?
+  settingsCompleted  Boolean          @default(false)
+
+  /// Locked-trade alert thresholds (cooldown, score drop, profit give-back,
+  /// expiry reminders, popup severity). Null = the defaults for riskLevel -
+  /// see lockedTradeRules.ts's alertPrefsFor.
+  tradeAlertPrefs Json?
+
+  brokerConnections   BrokerConnection[]
+  positions           Position[]
+  trackedTrades       TrackedTrade[]
+  tradeAlerts         TradeAlert[]
+  watchlistItems      WatchlistItem[]
+  upstoxAutoLogin     UpstoxAutoLogin?
+  upstoxApp           UpstoxApp?
+  radarStockSelection RadarStockSelection?
+  subscriptions       UserSubscription[]
+  paymentTransactions PaymentTransaction[]
+  couponRedemptions   CouponRedemption[]
+  subscriptionNotices SubscriptionNotification[]
+  futuresRadarWatches       FuturesRadarWatch[]
+  futuresRadarNotifications FuturesRadarNotification[]
+}
+
+// Economic events synchronized from a calendar provider, with manual admin
+// entries still supported for events not covered by the provider.
+model MarketEvent {
+  id              String              @id @default(cuid())
+  name            String
+  category        MarketEventCategory @default(OTHER)
+  startDate       DateTime
+  endDate         DateTime
+  riskLevel       EventRiskLevel
+  /// Underlying symbols or "MARKET" for a broad/index-wide event - e.g. ["NIFTY", "BANKNIFTY"].
+  marketsAffected String[]            @default([])
+  description     String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([startDate, endDate])
+}
+
+model BrokerConnection {
+  id             String                 @id @default(cuid())
+  userId         String
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  broker         String                 @default("UPSTOX")
+  accessToken    String
+  refreshToken   String?
+  tokenExpiresAt DateTime?
+  status         BrokerConnectionStatus @default(CONNECTED)
+  connectedAt    DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  // Upstox's UCC (their `user_id`) - captured from the OAuth token-exchange
+  // response, which already returns it today. It's the only per-user
+  // correlation key the Access Token Request webhook payload carries (its
+  // `client_id` is shared across every TradeBuddy user), so without this on
+  // file ahead of time, neither the webhook nor the scheduled requester
+  // below can tell which user a given Upstox account belongs to.
+  upstoxUserId String?
+
+  // Set specifically when accessToken itself changes (OAuth login or the
+  // webhook) - doubles as "token received at," so "authenticated today" is
+  // just this falling on today's IST calendar date, no separate flag needed.
+  lastTokenUpdatedAt DateTime?
+
+  // Scheduled Access Token Request bookkeeping (08:00/08:30/08:45/09:00 IST
+  // daily requester - connection.service.ts's runScheduledTokenRequests).
+  // tokenRequestStatus resets to NONE once a fresh token actually lands
+  // (either via this flow or a normal OAuth login), so it never "sticks"
+  // across days.
+  tokenRequestStatus TokenRequestStatus @default(NONE)
+  lastTokenRequestAt DateTime?
+
+  @@unique([userId, broker])
+  @@index([userId])
+  @@index([upstoxUserId])
+}
+
+enum TokenRequestStatus {
+  NONE
+  PENDING
+  RECEIVED
+  FAILED
+}
+
+model Instrument {
+  id               String         @id @default(cuid())
+  instrumentKey    String         @unique
+  symbol           String
+  name             String
+  exchange         String
+  instrumentType   InstrumentType
+  underlyingSymbol String?
+  expiry           DateTime?
+  strike           Decimal?       @db.Decimal(12, 2)
+  optionType       OptionType?
+  lotSize          Int            @default(1)
+  tickSize         Decimal        @default(0.05) @db.Decimal(6, 2)
+  isActive         Boolean        @default(true)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  marketSnapshots MarketSnapshot[]
+  positions       Position[]
+  candles         Candle[]
+
+  @@index([symbol])
+  @@index([underlyingSymbol, expiry])
+  @@index([instrumentType])
+}
+
+// OHLCV candles from Upstox's historical/intraday candle APIs. Kept
+// separate from MarketSnapshot (which is a tick-level current-state
+// snapshot, not a time series) - up to ~2 years is retained here for
+// server-side charting/indicators/backtesting, but the user-facing API
+// only ever returns a recent slice (see candle.service.ts).
+model Candle {
+  id           String     @id @default(cuid())
+  instrumentId String
+  instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+  interval     String
+  timestamp    DateTime
+  open         Decimal    @db.Decimal(12, 2)
+  high         Decimal    @db.Decimal(12, 2)
+  low          Decimal    @db.Decimal(12, 2)
+  close        Decimal    @db.Decimal(12, 2)
+  volume       BigInt     @default(0)
+  openInterest BigInt?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([instrumentId, interval, timestamp])
+}
+
+model MarketSnapshot {
+  id              String     @id @default(cuid())
+  instrumentId    String
+  instrument      Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+  ltp             Decimal    @db.Decimal(12, 2)
+  bid             Decimal?   @db.Decimal(12, 2)
+  ask             Decimal?   @db.Decimal(12, 2)
+  bidQty          Int?
+  askQty          Int?
+  volume          BigInt?
+  oi              BigInt?
+  changeInOi      BigInt?
+  iv              Decimal?   @db.Decimal(8, 4)
+  delta           Decimal?   @db.Decimal(8, 4)
+  gamma           Decimal?   @db.Decimal(8, 4)
+  theta           Decimal?   @db.Decimal(8, 4)
+  vega            Decimal?   @db.Decimal(8, 4)
+  rho             Decimal?   @db.Decimal(8, 4)
+  underlyingPrice Decimal?   @db.Decimal(12, 2)
+  capturedAt      DateTime
+  createdAt       DateTime   @default(now())
+
+  @@index([instrumentId, capturedAt])
+  // Supports the "latest snapshot per instrument" lookups (findLatestByInstrumentId(s),
+  // findLatestSnapshotsByInstrumentIds) - DISTINCT ON instrumentId ORDER BY capturedAt
+  // DESC. The ascending index above can't be scanned efficiently for that ordering,
+  // and this table grows unbounded (millions of rows within days), so those queries
+  // degraded into multi-second-to-minute full sorts without a matching index.
+  @@index([instrumentId, capturedAt(sort: Desc)], map: "MarketSnapshot_instrumentId_capturedAt_desc_idx")
+}
+
+/// One closing quote per near-the-money option contract per trading day, built from the 1-minute MarketSnapshot
+/// rows after the close (optionHistory.service.ts) - real option prices for backtests, ~375x smaller than the minutes.
+/// The last `OPTION_HISTORY_DB_RETENTION_DAYS` live here; older days move to gzipped JSON files (one per month).
+model OptionDailyQuote {
+  /// IST trading day, YYYY-MM-DD.
+  date             String
+  underlyingSymbol String
+  /// Contract expiry, YYYY-MM-DD.
+  expiry           String
+  strike           Float
+  /// CE | PE
+  optionType       String
+  bid              Float
+  ask              Float
+  ltp              Float?
+  iv               Float?
+  oi               Float?
+  volume           Float?
+  underlyingPrice  Float
+  /// When the closing quote was captured.
+  capturedAt       DateTime
+
+  @@id([date, underlyingSymbol, expiry, strike, optionType])
+  @@index([underlyingSymbol, date])
+}
+
+/// The latest walk-forward backtest verdict per strategy (validateAcrossSymbols, pooled over every symbol). Auto-pilot
+/// buys only strategies whose verdict here is EDGE (AUTO_PILOT_REQUIRE_PROVEN_EDGE) - see strategyEvidence.service.ts.
+/// Walk-forward verdict per market scope, holding period and strategy (strategyEvidence.service.ts). Auto-pilot buys a
+/// strategy for a user only while its verdict for the symbol's scope at the user's trader-type holding period is EDGE.
+model StrategyVerdict {
+  /// INDEX | STOCK
+  scope             String
+  horizonDays       Int
+  strategy          String
+  /// EDGE | NO_EDGE | INCONCLUSIVE
+  verdict           String
+  trades            Int
+  winRate           Float?
+  /// Mean net return per trade after costs, % of spot.
+  expectancyPercent Float?
+  tStat             Float?
+  symbolsPositive   Int
+  symbolsTested     Int
+  reasons           String[]
+  testedAt          DateTime
+
+  @@id([scope, horizonDays, strategy])
+}
+
+model Position {
+  id           String       @id @default(cuid())
+  userId       String
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  instrumentId String
+  instrument   Instrument   @relation(fields: [instrumentId], references: [id])
+  side         PositionSide
+  quantity     Int
+  avgPrice     Decimal      @db.Decimal(12, 2)
+  ltp          Decimal?     @db.Decimal(12, 2)
+  pnl          Decimal?     @db.Decimal(12, 2)
+  product      String
+  syncedAt     DateTime     @default(now())
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  @@unique([userId, instrumentId, product])
+  @@index([userId])
+}
+
+// PRD §26: Historical Opportunity Snapshots for backtesting & performance tracking
+model OpportunitySnapshot {
+  id                    String            @id @default(cuid())
+  underlyingSymbol      String
+  strategy              String
+  status                OpportunityStatus @default(WATCH)
+  score                 Float
+  scoreBreakdown        Json
+  regimeCondition       String
+  regimeSentiment       String
+  indiaVix              Float?
+  eventRiskLevel        String?
+  eventName             String?
+  legs                  Json
+  netPremium            Decimal           @db.Decimal(12, 2)
+  maxLoss               Decimal?          @db.Decimal(12, 2)
+  maxProfit             Decimal?          @db.Decimal(12, 2)
+  breakevens            Json
+  riskRewardRatio       Float?
+  spotPriceAtGeneration Decimal           @db.Decimal(12, 2)
+  expiry                DateTime
+  generatedAt           DateTime          @default(now())
+
+  // Prediction lifecycle: one row per (symbol, strategy) prediction
+  // *version*. A new version is written only when the structure changes
+  // (strikes/expiry); status changes update the same row.
+  predictionKey      String?
+  version            Int       @default(1)
+  lastValidatedAt    DateTime?
+  invalidatedAt      DateTime?
+  invalidationReason String?
+  dataQualityScore   Float?
+
+  // What was predicted at generation - compared against the settled outcome
+  // by the model-health monitor (calibration / drift).
+  probabilityOfProfit    Float?
+  predictedDirection     String?
+  predictedProbabilityUp Float?
+  spotAtSettlement       Decimal? @db.Decimal(12, 2)
+  // How the setup fit each trader timeframe's closed-candle buy/sell signal
+  // when it appeared ({"5minute:supertrend": "AGAINST", ...}) - measures
+  // whether holding "against" setups at Watch helps. Null = no direction.
+  timeframeFits          Json?
+  // The model's expected P&L after costs (per lot) when the setup was detected - what the radar expected, never
+  // what was realized. Null on snapshots written before it was recorded.
+  expectedNetEdge        Float?
+
+  // Outcome tracking for PRD §26 & §27
+  outcomeStatus          OutcomeStatus @default(PENDING)
+  realizedPnl            Decimal?      @db.Decimal(12, 2)
+  maxFavourableExcursion Decimal?      @db.Decimal(12, 2) // MFE
+  maxAdverseExcursion    Decimal?      @db.Decimal(12, 2) // MAE
+  closedAt               DateTime?
+  outcomeNotes           String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([underlyingSymbol, generatedAt])
+  @@index([strategy])
+  @@index([regimeCondition])
+  @@index([status])
+  @@index([outcomeStatus])
+  @@index([generatedAt])
+  @@index([predictionKey, version])
+  @@index([outcomeStatus, closedAt])
+  @@index([invalidatedAt, status])
+}
+
+// PRD §30: persisted Notification Service - radar alerts previously only
+// existed as in-memory Redux state fed by the WebSocket, so a page refresh
+// or a client that was offline when an alert fired lost it permanently.
+model RadarAlert {
+  id               String   @id @default(cuid())
+  type             String
+  underlyingSymbol String
+  strategy         String?
+  previousState    String?
+  newState         String?
+  confidenceScore  Float?
+  scoreShift       Float?
+  message          String
+  createdAt        DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// PRD §28: Dynamic Admin Strategy & Scoring Configuration
+model StrategyConfig {
+  id                     String   @id @default(cuid())
+  key                    String   @unique @default("DEFAULT")
+  name                   String   @default("Default Strategy Configuration")
+  enabledStrategies      String[] @default(["LONG_CALL", "LONG_PUT", "BULL_CALL_SPREAD", "BEAR_PUT_SPREAD", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "LONG_STRADDLE", "LONG_STRANGLE", "IRON_CONDOR", "BUTTERFLY"])
+  minConfidenceReady     Float    @default(80.0)
+  minConfidenceWatch     Float    @default(65.0)
+  minVolume              Int      @default(100)
+  maxBidAskSpreadPercent Float    @default(10.0)
+  minLiquidityScore      Float    @default(5.0)
+  /// PRD §28's "risk/reward thresholds" - a real hard gate (see strategy.service.ts's
+  /// findOpportunity), not just the scoring-weight nudge riskRewardMultiplier already
+  /// provides. Null = no gate (default) - many valid structures (unlimited-risk short
+  /// straddle/strangle) have riskRewardRatio: null and shouldn't be silently excluded
+  /// unless an admin opts into this.
+  minRiskRewardRatio     Float?
+  wingOffset             Int      @default(3)
+  strangleOffset         Int      @default(2)
+  innerWing              Int      @default(2)
+  outerWing              Int      @default(5)
+  butterflyWing          Int      @default(3)
+  vixLowThreshold        Float    @default(12.0)
+  vixHighThreshold       Float    @default(20.0)
+  expirySweetSpotMinDays Int      @default(7)
+  expirySweetSpotMaxDays Int      @default(35)
+  scoringWeights         Json?
+  /// Per trader type overrides of the multi-timeframe profile defaults
+  /// (traderProfile.ts DEFAULT_TIMEFRAME_PROFILES) - {"SWING_TRADER": {"primary": "day"}}.
+  /// Null = the code defaults for every type.
+  timeframeProfiles      Json?
+  isDefault              Boolean  @default(true)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+}
+
+// Out-of-sample validation verdicts for gated signal features (OI flow, OI
+// state, PCR, OI migration...). A feature's live weight stays 0 unless its
+// latest validation verdict is KEEP and an admin applies it.
+model FeatureValidation {
+  id                String    @id @default(cuid())
+  feature           String
+  verdict           String // KEEP | DROP | INSUFFICIENT
+  recommendedWeight Float
+  appliedWeight     Float?
+  appliedAt         DateTime?
+  appliedBy         String?
+  metrics           Json
+  underlyingSymbol  String
+  periodFrom        DateTime
+  periodTo          DateTime
+  createdAt         DateTime  @default(now())
+
+  @@index([feature, createdAt])
+}
+
+// Structured "what changed" record for every Radar prediction transition (Part 41).
+model PredictionChangeLog {
+  id               String   @id @default(cuid())
+  predictionKey    String
+  version          Int
+  underlyingSymbol String
+  strategy         String
+  fromStatus       String?
+  toStatus         String
+  trigger          String
+  reasons          Json
+  changes          Json
+  confidenceBefore Float?
+  confidenceAfter  Float?
+  createdAt        DateTime @default(now())
+
+  @@index([underlyingSymbol, createdAt])
+  @@index([predictionKey, version])
+}
+
+/// A locked Radar recommendation, monitored live against its exit plan
+/// (target, risk limit, time stop, invalidation, regime change). `legs`,
+/// `exitPlan` and `snapshot` are the original recommendation and are never
+/// rewritten - a better setup found later is shown as a separate alternative.
+///
+/// tradeState separates what the user did from what was suggested:
+/// IDEA = locked for monitoring only (simulated P&L), ENTERED = the user
+/// confirmed placing it, EXITED = the user confirmed closing all of it.
+model TrackedTrade {
+  id                 String    @id @default(cuid())
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  underlyingSymbol   String
+  strategy           String
+  expiry             String
+  lots               Int       @default(1)
+  lotSize            Int
+  legs               Json
+  /// Signed per unit: + credit received, - debit paid.
+  entryNetPerUnit    Float
+  maxLoss            Float?
+  maxProfit          Float?
+  exitPlan           Json
+  invalidationLevels Json?
+  /// Market state and lean at entry - the thesis the monitor checks against.
+  entryMarketState   String
+  lean               String
+  status             String    @default("ACTIVE")
+  peakPnl            Float     @default(0)
+  lastPnl            Float?
+  lastEvaluation     Json?
+  openedAt           DateTime  @default(now())
+  closedAt           DateTime?
+  closeReason        String?
+  updatedAt          DateTime  @default(now()) @updatedAt
+
+  tradeState           String    @default("ENTERED")
+  /// The recommendation exactly as it was when locked (scores, regime, IV,
+  /// Greeks, edge, sizing, data quality, missing fields). Written once.
+  snapshot             Json?
+  /// Radar prediction this came from (SYMBOL:STRATEGY@version) - provenance only.
+  opportunityKey       String?
+  /// Set while the lock is live, cleared on archive/exit/expiry - the unique
+  /// index stops the same idea being locked twice at once, even under races.
+  activeLockKey        String?   @unique
+  /// User-facing status: MONITORING, IMPROVING, PROFIT_TARGET_REACHED,
+  /// WEAKENING, REVIEW_REQUIRED, INVALID, EXPIRY_APPROACHING, DATA_STALE,
+  /// PAUSED, EXPIRED, CLOSED, ARCHIVED.
+  monitorStatus        String    @default("MONITORING")
+  pausedAt             DateTime?
+  archivedAt           DateTime?
+  /// Per-trade overrides: targetPnl, protectArmPnl, giveBackPercent, lossAlertPnl, expiryReminderHours.
+  alertRules           Json?
+  /// Per-rule episode state - each condition alerts once until it resets.
+  alertState           Json?
+  dataStale            Boolean   @default(false)
+  lastQuoteAt          DateTime?
+  troughPnl            Float?
+  peakAt               DateTime?
+  troughAt             DateTime?
+  targetReachedAt      DateTime?
+  enteredAt            DateTime?
+  /// Per-leg entry prices: [{ index, price, source: MARKET_AT_CONFIRMATION | USER_REPORTED }].
+  entryFills           Json?
+  exitedLots           Int       @default(0)
+  /// Every confirmed (partial) exit: [{ lots, at, fills, pnl, charges }].
+  exits                Json?
+  realizedPnl          Float?
+  chargesEstimate      Float?
+  /// UNVERIFIED | BROKER_MATCHED | BROKER_MISMATCH - only BROKER_MATCHED counts as a verified position.
+  verification         String    @default("UNVERIFIED")
+  verifiedAt           DateTime?
+  verificationNote     String?
+  /// Final result: TARGET_REACHED_THEN_CLOSED, CLOSED_BY_USER, EXPIRED, ARCHIVED, INVALIDATED ...
+  outcome              String?
+  /// Expiry result for an idea, when the settlement price is known.
+  expiryOutcome        Json?
+  /// Peak estimate minus the final value - a labelled estimate, never a realized loss.
+  missedProfitEstimate Float?
+  /// STRATEGY = a whole recommendation, LEG = one option leg of it, STOCK = a cash-equity setup.
+  lockKind             String    @default("STRATEGY")
+  /// For a LEG lock: the strategy the leg was taken from.
+  sourceStrategy       String?
+  /// Latest monitor recommendation: HOLD, REVIEW_EXIT, COMPARE_ALTERNATIVES, RISK_WARNING, EXPIRY_WARNING, INVALIDATED, NO_DATA.
+  recommendation       String    @default("HOLD")
+
+  alerts TradeAlert[]
+  events TradeEvent[]
+
+  @@index([userId, status])
+  @@index([status])
+  @@index([userId, monitorStatus])
+  @@index([userId, archivedAt])
+  @@index([expiry])
+}
+
+/// A locked-trade alert for one user (never broadcast). `id` is
+/// deterministic (trade:rule:episode), so a retried or concurrent monitor
+/// pass can never store - or push - the same alert twice.
+model TradeAlert {
+  id               String       @id
+  userId           String
+  user             User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  trackedTradeId   String
+  trackedTrade     TrackedTrade @relation(fields: [trackedTradeId], references: [id], onDelete: Cascade)
+  rule             String
+  /// INFO | WARNING | HIGH | CRITICAL - set by explicit rules, never by a model score.
+  severity         String
+  underlyingSymbol String
+  strategy         String
+  title            String
+  message          String
+  previousState    String?
+  newState         String?
+  reasons          Json
+  /// Original vs current reference values at alert time.
+  values           Json
+  strategyValue    Float?
+  pnl              Float?
+  /// SIMULATED | ESTIMATED | null (not calculable).
+  pnlKind          String?
+  dataTimestamp    DateTime?
+  suggestedAction  String
+  createdAt        DateTime     @default(now())
+  /// When the live push reached at least one open session (null = picked up on the next sync).
+  deliveredAt      DateTime?
+  readAt           DateTime?
+  acknowledgedAt   DateTime?
+  dismissedAt      DateTime?
+  snoozedUntil     DateTime?
+  /// The recommendation when the alert fired.
+  recommendation   String?
+  /// When the alert's condition cleared (its episode ended) - null while it still holds.
+  resolvedAt       DateTime?
+
+  @@index([userId, createdAt])
+  @@index([userId, readAt])
+  @@index([trackedTradeId, createdAt])
+}
+
+/// History of a locked trade: lock, status changes, periodic samples,
+/// entry/exit, pause, reconciliation. Samples are written at an interval,
+/// never per tick.
+model TradeEvent {
+  id             String       @id @default(cuid())
+  trackedTradeId String
+  trackedTrade   TrackedTrade @relation(fields: [trackedTradeId], references: [id], onDelete: Cascade)
+  userId         String
+  kind           String
+  fromStatus     String?
+  toStatus       String?
+  pnl            Float?
+  strategyValue  Float?
+  spot           Float?
+  data           Json?
+  createdAt      DateTime     @default(now())
+
+  @@index([trackedTradeId, createdAt])
+  @@index([userId, createdAt])
+}
+
+/// Underlyings (or one strategy on an underlying) a user follows on the
+/// Radar without locking specific legs. strategy "" = the whole underlying.
+model WatchlistItem {
+  id               String   @id @default(cuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  underlyingSymbol String
+  strategy         String   @default("")
+  /// What the radar said when it was added (price, best setup, score, grade, prediction) - the baseline its changes are shown against.
+  snapshot         Json?
+  createdAt        DateTime @default(now())
+
+  @@unique([userId, underlyingSymbol, strategy])
+  @@index([userId])
+}
+
+/// One ATM implied-vol reading per underlying per IST trading day - the
+/// history a stock's IV rank/percentile is computed from (indices use India VIX).
+model DailyIv {
+  underlyingSymbol String
+  date             String
+  atmIv            Float
+  updatedAt        DateTime @updatedAt
+
+  @@id([underlyingSymbol, date])
+}
+
+/// Morning Upstox login over Telegram (upstoxAutoLogin.service.ts): at the
+/// configured IST time the server opens Upstox's login page headlessly, enters
+/// the mobile number, and the Telegram bot asks the user for the SMS OTP; the
+/// PIN is entered from here. Mobile and PIN are AES-256-GCM ciphertext
+/// (utils/secretBox.ts, key CREDENTIALS_ENCRYPTION_KEY) - never stored plain.
+model UpstoxAutoLogin {
+  id                    String    @id @default(cuid())
+  userId                String    @unique
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  enabled               Boolean   @default(true)
+  mobileEnc             String
+  pinEnc                String
+  /// Shown in Telegram ("OTP sent to ******1234") - the only plain part of the number.
+  mobileLast4           String
+  /// The user's private chat with the bot, set by /start <telegramLinkCode>.
+  telegramChatId        String?   @unique
+  telegramLinkCode      String?   @unique
+  telegramLinkExpiresAt DateTime?
+  lastAttemptAt         DateTime?
+  /// CONNECTED | OTP_TIMEOUT | OTP_REJECTED | PIN_REJECTED | FAILED
+  lastResult            String?
+  lastError             String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+/// A user's own Upstox API app. Upstox "Indie" apps only let the account that
+/// created them sign in, so each user registers one with TradeBuddy's redirect
+/// URL and saves its key here (upstoxApp.service.ts). apiKey is Upstox's
+/// client_id - not secret, and the field the token webhook identifies the app
+/// by; apiSecretEnc is AES-256-GCM ciphertext (utils/secretBox.ts, key
+/// CREDENTIALS_ENCRYPTION_KEY). No row = the server's UPSTOX_CLIENT_ID app.
+model UpstoxApp {
+  id           String   @id @default(cuid())
+  userId       String   @unique
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  apiKey       String
+  apiSecretEnc String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([apiKey])
+}
+
+/// Which underlyings one user's Opportunity Radar shows - per user, never shared. ALL = every tracked underlying;
+/// CUSTOM = exactly `instrumentKeys` (an empty CUSTOM list shows nothing - it never falls back to all).
+model RadarStockSelection {
+  userId         String   @id
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  mode           String   @default("ALL")
+  /// Canonical instrument keys of the selected underlyings (Instrument.instrumentKey).
+  instrumentKeys String[] @default([])
+  updatedAt      DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Subscriptions. Money is integer paise throughout; every timestamp is UTC. A user's access is a series of
+// non-overlapping UserSubscription periods (a renewal is a new period starting where the paid one ends). Paid access
+// is only ever created from a verified payment (or an audited admin grant). Subscriptions never change trading-risk
+// controls or enable restricted features (auto-pilot keeps its own rules).
+// ---------------------------------------------------------------------------------------------------------------
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  EXPIRED
+  CANCELLED
+  PENDING_PAYMENT
+}
+
+enum DiscountType {
+  PERCENT
+  FLAT
+}
+
+enum PaymentStatus {
+  CREATED
+  PAID
+  FAILED
+}
+
+enum SubscriptionSource {
+  TRIAL
+  PURCHASE
+  ADMIN_GRANT
+}
+
+/// A plan users can buy (or the free trial). `code` is stable (TRIAL, MONTH_1, ...); everything else is admin-editable.
+model SubscriptionPlan {
+  id              String   @id @default(cuid())
+  code            String   @unique
+  name            String
+  description     String?
+  isTrial         Boolean  @default(false)
+  /// Ignored for the trial - its length is SubscriptionSettings.trialDays.
+  durationDays    Int
+  /// List price, paise.
+  pricePaise      Int      @default(0)
+  /// The plan's own standing discount, percent of the list price (0-100).
+  discountPercent Int      @default(0)
+  /// Feature keys this plan unlocks (see subscription feature keys).
+  features        String[] @default([])
+  displayOrder    Int      @default(0)
+  isActive        Boolean  @default(true)
+  /// Badge on the pricing card, e.g. "Best Value".
+  highlight       String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  subscriptions UserSubscription[]
+  payments      PaymentTransaction[]
+}
+
+/// One period of access. TRIAL/ACTIVE grant access while startAt <= now < endAt; PENDING_PAYMENT never does.
+model UserSubscription {
+  id               String              @id @default(cuid())
+  userId           String
+  user             User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  planId           String
+  plan             SubscriptionPlan    @relation(fields: [planId], references: [id])
+  status           SubscriptionStatus
+  source           SubscriptionSource
+  startAt          DateTime
+  endAt            DateTime
+  /// Phase one has no automatic debits: "renewal" means reminders and a renew prompt. Turned off by a cancellation
+  /// that keeps access to the end of the period.
+  renewalReminders Boolean             @default(true)
+  cancelledAt      DateTime?
+  cancelReason     String?
+  /// Set for PURCHASE periods - the verified payment that created them.
+  paymentId        String?             @unique
+  payment          PaymentTransaction? @relation(fields: [paymentId], references: [id])
+  couponId         String?
+  amountPaise      Int                 @default(0)
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  @@index([userId, endAt])
+  @@index([status, endAt])
+}
+
+model Coupon {
+  id                String       @id @default(cuid())
+  /// Stored upper-case; matched case-insensitively.
+  code              String       @unique
+  description       String?
+  discountType      DiscountType
+  /// PERCENT: 1-100. FLAT: paise.
+  discountValue     Int
+  maxDiscountPaise  Int?
+  minOrderPaise     Int?
+  /// Empty = every paid plan.
+  planIds           String[]     @default([])
+  startsAt          DateTime?
+  endsAt            DateTime?
+  totalUsageLimit   Int?
+  perUserLimit      Int?         @default(1)
+  firstPurchaseOnly Boolean      @default(false)
+  /// May combine with an automatic offer (also needs SubscriptionSettings.allowStacking and the offer's consent).
+  stackable         Boolean      @default(false)
+  isActive          Boolean      @default(true)
+  usedCount         Int          @default(0)
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  redemptions CouponRedemption[]
+}
+
+/// A coupon actually used - written in the same transaction that activates the paid period.
+model CouponRedemption {
+  id            String             @id @default(cuid())
+  couponId      String
+  coupon        Coupon             @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  paymentId     String             @unique
+  payment       PaymentTransaction @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  discountPaise Int
+  createdAt     DateTime           @default(now())
+
+  @@index([couponId, userId])
+}
+
+/// An automatic discount - applied without a code while it runs.
+model PromotionalOffer {
+  id                   String       @id @default(cuid())
+  name                 String
+  description          String?
+  discountType         DiscountType
+  discountValue        Int
+  maxDiscountPaise     Int?
+  planIds              String[]     @default([])
+  startsAt             DateTime
+  endsAt               DateTime
+  firstPurchaseOnly    Boolean      @default(false)
+  stackableWithCoupons Boolean      @default(false)
+  isActive             Boolean      @default(true)
+  createdAt            DateTime     @default(now())
+  updatedAt            DateTime     @updatedAt
+}
+
+/// A payment attempt. Card details are never stored - only the gateway's order/payment ids.
+model PaymentTransaction {
+  id                String           @id @default(cuid())
+  userId            String
+  user              User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  planId            String
+  plan              SubscriptionPlan @relation(fields: [planId], references: [id])
+  provider          String           @default("RAZORPAY")
+  providerOrderId   String?          @unique
+  providerPaymentId String?          @unique
+  status            PaymentStatus    @default(CREATED)
+  basePaise         Int
+  discountPaise     Int
+  taxPaise          Int
+  amountPaise       Int
+  currency          String           @default("INR")
+  couponId          String?
+  offerId           String?
+  /// The full price breakdown at order time - what the receipt shows.
+  quote             Json
+  failureReason     String?
+  receiptNumber     String?          @unique
+  paidAt            DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  subscription UserSubscription?
+  redemption   CouponRedemption?
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+}
+
+/// Who changed whose access, and how - admin grants, extensions, revocations, plan/coupon changes.
+model SubscriptionAuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  actorId   String?
+  action    String
+  details   Json?
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
+}
+
+/// Singleton (id = 1).
+model SubscriptionSettings {
+  id                Int      @id @default(1)
+  trialDays         Int      @default(7)
+  /// GST etc., basis points added on top of the discounted price (1800 = 18%). 0 = none.
+  taxBps            Int      @default(1800)
+  taxLabel          String   @default("GST")
+  allowStacking     Boolean  @default(false)
+  trialReminderDays Int      @default(2)
+  paidReminderDays  Int[]    @default([7, 3, 1])
+  businessName      String   @default("TradeBuddy")
+  businessGstin     String?
+  updatedAt         DateTime @updatedAt
+}
+
+/// In-app subscription notices (also sent to the user's Telegram when set). `dedupeKey` makes each one unique.
+model SubscriptionNotification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      String
+  dedupeKey String    @unique
+  title     String
+  message   String
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Engine configuration, feature flags and admin audit (futures engine plan, Phase 0 - docs/futures-engine/PLAN.md)
+// ---------------------------------------------------------------------------------------------------------------
+
+enum EngineConfigStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+/// One immutable version of a named engine configuration (e.g. "futures.analytics"). Payload, key and version can
+/// never change after insert (DB trigger); only the lifecycle (status / activatedAt / activatedBy) moves. At most
+/// one ACTIVE version per key (partial unique index). Rollback re-activates an older version - nothing is edited.
+model EngineConfigVersion {
+  id          String             @id @default(cuid())
+  key         String
+  version     Int
+  payload     Json
+  status      EngineConfigStatus @default(DRAFT)
+  note        String?
+  createdBy   String?
+  createdAt   DateTime           @default(now())
+  activatedAt DateTime?
+  activatedBy String?
+
+  @@unique([key, version])
+  @@index([key, status])
+}
+
+/// Runtime half of a two-key feature switch: a feature runs only when its env master switch AND this row are on.
+/// Every change is written to AdminAuditLog with the before/after value.
+model FeatureFlag {
+  key       String   @id
+  enabled   Boolean  @default(false)
+  note      String?
+  updatedBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Append-only record of every admin change to engine config and flags (UPDATE/DELETE rejected by a DB trigger).
+model AdminAuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String
+  entityType String
+  entityId   String?
+  before     Json?
+  after      Json?
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId, createdAt])
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Futures module - prediction history and independent paper trading (docs/futures-engine). Additive only; nothing
+// here references or changes the options tables. Removable without touching Options.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A Futures Radar BUY/SELL as it was issued. Immutable (DB trigger): outcomes go to FuturesPredictionOutcome.
+model FuturesPrediction {
+  id              String                    @id @default(cuid())
+  underlying      String
+  profile         String
+  signal          String
+  strategyId      String
+  strategyVersion Int
+  modelVersion    String
+  instrumentKey   String
+  tradingSymbol   String
+  expiry          String
+  predictedAt     DateTime
+  horizonEndsAt   DateTime
+  referencePrice  Decimal                   @db.Decimal(16, 4)
+  /// futures - spot when issued: converts futures levels to the spot chart used for evaluation.
+  basisOffset     Decimal                   @db.Decimal(16, 4)
+  entryMin        Decimal                   @db.Decimal(16, 4)
+  entryMax        Decimal                   @db.Decimal(16, 4)
+  stopLoss        Decimal                   @db.Decimal(16, 4)
+  target1         Decimal                   @db.Decimal(16, 4)
+  target2         Decimal                   @db.Decimal(16, 4)
+  target3         Decimal                   @db.Decimal(16, 4)
+  buyScore        Float
+  sellScore       Float
+  lotSize         Int
+  /// The full prediction response as issued (spec §53).
+  payload         Json
+  createdAt       DateTime                  @default(now())
+  outcome         FuturesPredictionOutcome?
+  /// v2 issue-time parameters (null on older rows - never back-filled).
+  setupKey        String?
+  entryType       String?
+  entryRule       Json?
+  validUntil      DateTime?
+  exitPolicy      Json?
+  executionModel  Json?
+  costVersion     String?
+  spotAtIssue     Decimal?                  @db.Decimal(16, 4)
+  confidence      Float?
+  marketRegime    String?
+  contractMonth   String?
+  lots            Int?
+  /// SIGNAL = a published recommendation. RESEARCH = a setup that passed every live check but whose strategy isn't
+  /// validated: tracked automatically as a forward paper trade to build evidence - never shown as a suggestion.
+  track           String                    @default("SIGNAL")
+  evaluation      FuturesSignalEvaluation?
+  events          FuturesSignalEvent[]
+
+  @@index([setupKey])
+  @@index([track, predictedAt])
+  @@index([predictedAt])
+  @@index([instrumentKey])
+  @@index([underlying, profile, predictedAt])
+  @@index([strategyId, predictedAt])
+  @@index([horizonEndsAt])
+}
+
+/// What happened after a FuturesPrediction, evaluated on prices that came AFTER it.
+model FuturesPredictionOutcome {
+  id               String            @id @default(cuid())
+  predictionId     String            @unique
+  prediction       FuturesPrediction @relation(fields: [predictionId], references: [id], onDelete: Restrict)
+  /// TARGET (T1 before stop), STOP, TIMEOUT, AMBIGUOUS (stop and T1 inside one bar - counted as a loss), NO_DATA
+  result           String
+  firstHitAt       DateTime?
+  maxTargetReached Int               @default(0)
+  exitPrice        Decimal?          @db.Decimal(16, 4)
+  realizedR        Float?
+  mfeR             Float?
+  maeR             Float?
+  dataInterval     String
+  barsUsed         Int
+  evaluatedAt      DateTime          @default(now())
+
+  @@index([result])
+}
+
+/// One virtual futures account per user - separate from options paper trading.
+model FuturesPaperAccount {
+  id              String                 @id @default(cuid())
+  userId          String                 @unique
+  startingCapital Decimal                @db.Decimal(16, 2)
+  /// Cash after realised P&L, daily MTM settlements and charges.
+  cash            Decimal                @db.Decimal(16, 2)
+  chargesPaid     Decimal                @default(0) @db.Decimal(16, 2)
+  lastSettledDate String?
+  createdAt       DateTime               @default(now())
+  updatedAt       DateTime               @updatedAt
+  orders          FuturesPaperOrder[]
+  positions       FuturesPaperPosition[]
+  ledger          FuturesPaperLedger[]
+}
+
+model FuturesPaperOrder {
+  id            String              @id @default(cuid())
+  accountId     String
+  account       FuturesPaperAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  userId        String
+  /// Idempotency key from the client: the same key never places a second order.
+  clientOrderId String
+  instrumentKey String
+  underlying    String
+  tradingSymbol String
+  side          String
+  /// OPEN a position, CLOSE one, or ROLL (close current + open next).
+  intent        String
+  orderType     String
+  lots          Int
+  quantity      Int
+  limitPrice    Decimal?            @db.Decimal(16, 4)
+  stopLoss      Decimal?            @db.Decimal(16, 4)
+  target        Decimal?            @db.Decimal(16, 4)
+  /// PENDING, FILLED, PARTIALLY_FILLED, REJECTED, CANCELLED
+  status        String
+  filledQty     Int                 @default(0)
+  avgFillPrice  Decimal?            @db.Decimal(16, 4)
+  charges       Decimal             @default(0) @db.Decimal(16, 2)
+  rejectReason  String?
+  positionId    String?
+  predictionId  String?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  @@unique([userId, clientOrderId])
+  @@index([accountId, createdAt])
+  @@index([status])
+}
+
+model FuturesPaperPosition {
+  id            String              @id @default(cuid())
+  accountId     String
+  account       FuturesPaperAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  userId        String
+  instrumentKey String
+  underlying    String
+  tradingSymbol String
+  segment       String
+  expiry        String
+  lotSize       Int
+  direction     String
+  quantity      Int
+  avgEntryPrice Decimal             @db.Decimal(16, 4)
+  /// Price the open P&L is measured from: entry, then each daily settlement price (no double counting).
+  settlementRef Decimal             @db.Decimal(16, 4)
+  stopLoss      Decimal             @db.Decimal(16, 4)
+  target        Decimal?            @db.Decimal(16, 4)
+  blockedMargin Decimal             @db.Decimal(16, 2)
+  /// MTM already moved into cash by daily settlements.
+  settledPnl    Decimal             @default(0) @db.Decimal(16, 2)
+  charges       Decimal             @default(0) @db.Decimal(16, 2)
+  status        String
+  exitPrice     Decimal?            @db.Decimal(16, 4)
+  exitReason    String?
+  /// Gross P&L over the whole trade (settled + final), before charges.
+  realizedPnl   Decimal?            @db.Decimal(16, 2)
+  highestPrice  Decimal             @db.Decimal(16, 4)
+  lowestPrice   Decimal             @db.Decimal(16, 4)
+  predictionId  String?
+  openedAt      DateTime            @default(now())
+  closedAt      DateTime?
+  updatedAt     DateTime            @updatedAt
+
+  @@index([accountId, status])
+  @@index([status])
+}
+
+/// Append-only cash movements of a paper account (DB trigger).
+model FuturesPaperLedger {
+  id         String              @id @default(cuid())
+  accountId  String
+  account    FuturesPaperAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  /// CHARGES, SETTLEMENT (daily MTM), REALIZED (final P&L at close), RESET
+  type       String
+  amount     Decimal             @db.Decimal(16, 2)
+  positionId String?
+  orderId    String?
+  note       String?
+  createdAt  DateTime            @default(now())
+
+  @@index([accountId, createdAt])
+}
+
+/// Closing option quotes rebuilt for the real-price options backtest (src/modules/optionsRealBacktest). Same shape as
+/// OptionDailyQuote, but the underlying price comes from the underlying's own recorded snapshot when the option tick
+/// has none (the live feed never sends it). Additive: OptionDailyQuote and its jobs are untouched.
+model OptionRealCloseQuote {
+  /// IST trading day, YYYY-MM-DD.
+  date             String
+  underlyingSymbol String
+  expiry           String
+  strike           Float
+  /// CE | PE
+  optionType       String
+  bid              Float
+  ask              Float
+  ltp              Float?
+  iv               Float?
+  oi               Float?
+  volume           Float?
+  underlyingPrice  Float
+  /// FEED (the option tick carried it) | SPOT_SNAPSHOT (the underlying's own snapshot, within 2 minutes)
+  underlyingSource String
+  capturedAt       DateTime
+  builtAt          DateTime @default(now())
+
+  @@id([date, underlyingSymbol, expiry, strike, optionType])
+  @@index([underlyingSymbol, date])
+  @@index([date])
+}
+
+/// A Futures backtest run (spec Part J): parameters, status and results (metrics per strategy, folds, sample trades).
+model FuturesBacktestRun {
+  id         String    @id @default(cuid())
+  userId     String
+  /// QUEUED, RUNNING, DONE, FAILED
+  status     String
+  params     Json
+  results    Json?
+  error      String?
+  createdAt  DateTime  @default(now())
+  startedAt  DateTime?
+  finishedAt DateTime?
+
+  @@index([createdAt])
+  @@index([status])
+}
+
+/// Futures signal replay run: historical market data replayed through the production Futures engine (additive).
+model FuturesReplayRun {
+  id         String                @id @default(cuid())
+  /// RUNNING, DONE, FAILED
+  status     String
+  params     Json
+  summary    Json?
+  /// Where the CSV / Excel / Markdown report and the full scan log were written.
+  reportDir  String?
+  error      String?
+  createdAt  DateTime              @default(now())
+  startedAt  DateTime?
+  finishedAt DateTime?
+  signals    FuturesReplaySignal[]
+  validations FuturesStrategyValidation[]
+  experiments FuturesStrategyExperiment[]
+
+  @@index([createdAt])
+}
+
+/// Every unique BUY / SELL recommendation of a replay run, preserved permanently with its final status.
+model FuturesReplaySignal {
+  id               String           @id @default(cuid())
+  runId            String
+  run              FuturesReplayRun @relation(fields: [runId], references: [id], onDelete: Restrict)
+  recommendationId String
+  profile          String
+  symbol           String
+  strategyId       String
+  signal           String
+  scanAt           DateTime
+  confidence       Float
+  /// EXECUTED, NOT_EXECUTED
+  finalStatus      String
+  payload          Json
+  createdAt        DateTime         @default(now())
+
+  @@unique([runId, recommendationId])
+  @@index([runId, profile])
+}
+
+/// Daily futures OI history: one row per contract per IST trading day, last write of the day = close (additive).
+model FuturesOISnapshot {
+  date          String
+  instrumentKey String
+  underlying    String
+  segment       String
+  contractMonth String
+  expiry        String
+  lotSize       Int
+  ltp           Float
+  volume        BigInt?
+  oi            BigInt?
+  oiChange      BigInt?
+  spot          Float?
+  basis         Float?
+  basisPct      Float?
+  capturedAt    DateTime
+
+  @@id([date, instrumentKey])
+  @@index([underlying, date])
+}
+
+/// Lock row per ACTIVE setup - its primary key prevents duplicate issuance; deleted when the signal is terminal.
+model FuturesActiveSetup {
+  setupKey     String   @id
+  predictionId String   @unique
+  underlying   String
+  profile      String
+  createdAt    DateTime @default(now())
+}
+
+/// Evaluation v2 state of one signal (mutable, engine-versioned, idempotent).
+model FuturesSignalEvaluation {
+  predictionId          String            @id
+  prediction            FuturesPrediction @relation(fields: [predictionId], references: [id], onDelete: Restrict)
+  lifecycleStatus       String
+  entryStatus           String
+  finalOutcome          String
+  isFinal               Boolean           @default(false)
+  reasonCode            String?
+  entryAt               DateTime?
+  entryPrice            Decimal?          @db.Decimal(16, 4)
+  entryRequested        Decimal?          @db.Decimal(16, 4)
+  entrySlippage         Decimal?          @db.Decimal(16, 4)
+  t1Hit                 Boolean           @default(false)
+  t1At                  DateTime?
+  t2Hit                 Boolean           @default(false)
+  t2At                  DateTime?
+  t3Hit                 Boolean           @default(false)
+  t3At                  DateTime?
+  highestTarget         Int               @default(0)
+  exitAt                DateTime?
+  exitPrice             Decimal?          @db.Decimal(16, 4)
+  exitReason            String?
+  exits                 Json?
+  holdingMinutes        Int?
+  currentStop           Decimal?          @db.Decimal(16, 4)
+  lots                  Int
+  lotSize               Int
+  riskPerUnit           Decimal?          @db.Decimal(16, 4)
+  riskPerLot            Decimal?          @db.Decimal(16, 2)
+  totalRisk             Decimal?          @db.Decimal(16, 2)
+  rrT1                  Float?
+  rrT2                  Float?
+  rrT3                  Float?
+  grossPnl              Decimal?          @db.Decimal(16, 2)
+  charges               Decimal?          @db.Decimal(16, 2)
+  slippageCost          Decimal?          @db.Decimal(16, 2)
+  netPnl                Decimal?          @db.Decimal(16, 2)
+  grossR                Float?
+  netR                  Float?
+  mfePoints             Decimal?          @db.Decimal(16, 4)
+  maePoints             Decimal?          @db.Decimal(16, 4)
+  mfePct                Float?
+  maePct                Float?
+  mfeR                  Float?
+  maeR                  Float?
+  mfeAt                 DateTime?
+  maeAt                 DateTime?
+  maxUnrealisedProfit   Decimal?          @db.Decimal(16, 2)
+  maxUnrealisedLoss     Decimal?          @db.Decimal(16, 2)
+  dataSource            String?
+  dataTimeframe         String?
+  barsUsed              Int               @default(0)
+  engineVersion         String
+  executionModelVersion String?
+  exitPolicyVersion     String?
+  costVersion           String?
+  retryCount            Int               @default(0)
+  lastError             String?
+  lastSuccessAt         DateTime?
+  nextRetryAt           DateTime?
+  firstEvaluatedAt      DateTime          @default(now())
+  evaluatedAt           DateTime          @default(now())
+
+  @@index([lifecycleStatus])
+  @@index([finalOutcome])
+  @@index([evaluatedAt])
+  @@index([isFinal, nextRetryAt])
+}
+
+/// Lifecycle timeline of a signal: ISSUED, ENTRY_TRIGGERED, T1_HIT, STOP_UPDATED, EXIT_*, EVALUATED, ... (idempotent).
+model FuturesSignalEvent {
+  id           String            @id @default(cuid())
+  predictionId String
+  prediction   FuturesPrediction @relation(fields: [predictionId], references: [id], onDelete: Restrict)
+  type         String
+  at           DateTime
+  price        Decimal?          @db.Decimal(16, 4)
+  detail       Json?
+  createdAt    DateTime          @default(now())
+
+  @@unique([predictionId, type, at])
+  @@index([predictionId, at])
+}
+
+/// One strategy + profile + direction's validation in a replay run (versioned, immutable once written).
+model FuturesStrategyValidation {
+  id                 String           @id @default(cuid())
+  runId              String
+  run                FuturesReplayRun @relation(fields: [runId], references: [id], onDelete: Restrict)
+  profile            String
+  strategyId         String
+  strategyVersion    Int
+  side               String
+  /// NOT_VALIDATED, INSUFFICIENT_DATA, PRELIMINARY, VALIDATED, UNDER_REVIEW, DEGRADED, FAILED, RESEARCH_ONLY, DISABLED
+  status             String
+  evidenceStatus     String
+  validationVersion  String
+  evaluationVersion  String
+  reliabilityVersion String
+  reliability        Float?
+  reliabilityMax     Float?
+  reliabilityComplete Boolean         @default(false)
+  components         Json
+  metrics            Json
+  checks             Json
+  cohorts            Json
+  levels             Json
+  failure            Json
+  excursion          Json
+  exits              Json
+  audit              Json
+  period             Json
+  createdAt          DateTime         @default(now())
+
+  @@unique([runId, profile, strategyId, side])
+  @@index([profile, strategyId, side, createdAt])
+}
+
+/// Strategy version lifecycle history (DRAFT -> ... -> ACTIVE, FAILED, DEGRADED, DISABLED ...). Append-only audit trail.
+model FuturesStrategyPromotion {
+  id              String   @id @default(cuid())
+  strategyId      String
+  strategyVersion Int
+  profile         String
+  side            String
+  fromState       String?
+  toState         String
+  reason          String
+  evidence        Json?
+  /// User id of the administrator, or "system" for the degradation monitor.
+  actor           String
+  createdAt       DateTime @default(now())
+
+  @@index([strategyId, strategyVersion, profile, side, createdAt])
+}
+
+/// Strategy health alerts from the degradation monitor; one per strategy key, kind and IST day (idempotent).
+model FuturesStrategyAlert {
+  id              String    @id @default(cuid())
+  dedupeKey       String    @unique
+  strategyId      String
+  strategyVersion Int
+  profile         String
+  side            String
+  kind            String
+  severity        String
+  message         String
+  metrics         Json?
+  createdAt       DateTime  @default(now())
+  resolvedAt      DateTime?
+
+  @@index([createdAt])
+}
+
+/// A predefined configuration variant judged on chronological train / validation / test periods (research only).
+model FuturesStrategyExperiment {
+  id             String           @id @default(cuid())
+  runId          String
+  run            FuturesReplayRun @relation(fields: [runId], references: [id], onDelete: Restrict)
+  profile        String
+  scenarioId     String
+  label          String
+  config         Json
+  datasetVersion String
+  periods        Json
+  baseline       Json
+  candidate      Json
+  conclusion     String
+  createdAt      DateTime         @default(now())
+
+  @@unique([runId, profile, scenarioId])
+}
+
+/// "Alert me" on a Futures Radar contract: after every radar cycle the contract's status is compared with the last one
+/// seen, and a notification is written when it moves up to Almost ready (WATCH), Research or Ready.
+model FuturesRadarWatch {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  instrument String
+  profile    String
+  /// 0 none / emerging, 1 almost ready, 2 research, 3 ready - the last level seen (null = not seen yet).
+  lastLevel  Int?
+  lastStatus String?
+  lastNotifiedAt DateTime?
+  createdAt  DateTime  @default(now())
+  notifications FuturesRadarNotification[]
+
+  @@unique([userId, instrument, profile])
+  @@index([instrument, profile])
+}
+
+model FuturesRadarNotification {
+  id         String            @id @default(cuid())
+  userId     String
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  watchId    String
+  watch      FuturesRadarWatch @relation(fields: [watchId], references: [id], onDelete: Cascade)
+  instrument String
+  profile    String
+  fromStatus String?
+  toStatus   String
+  title      String
+  message    String
+  createdAt  DateTime          @default(now())
+  readAt     DateTime?
+
+  @@index([userId, createdAt])
+  @@index([userId, readAt])
+}
+
+/// Options Radar "What to buy now" signals as shown to users, followed with real option prices and the signal's own
+/// exits (1 lot, after charges) - the Radar's own record, independent of any user's trades or the auto-pilot.
+model OptionsRadarSignal {
+  id             String    @id @default(cuid())
+  /// date|symbol|experiment|slot - one signal per checkpoint / day / indicator entry.
+  signalKey      String    @unique
+  tradeDate      String
+  symbol         String
+  experiment     String
+  optionType     String
+  instrumentKey  String
+  contractLabel  String
+  strike         Float
+  expiry         String
+  lotSize        Int
+  shownAt        DateTime
+  entryPremium   Float
+  indexAtEntry   Float?
+  indexStop      Float?
+  targetPremium  Float?
+  stopPremium    Float?
+  verdict        String?
+  rewardRisk     Float?
+  status         String    @default("OPEN")
+  lastPremium    Float?
+  lastPremiumAt  DateTime?
+  peakPremium    Float?
+  exitPremium    Float?
+  exitAt         DateTime?
+  exitReason     String?
+  netPnl         Float?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([tradeDate, symbol, experiment])
+  @@index([status])
+}

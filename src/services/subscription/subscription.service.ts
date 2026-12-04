@@ -1,0 +1,309 @@
+import { env } from "../../config/env.js";
+import { logger } from "../../utils/logger.js";
+import { BadRequestError, ConflictError, NotFoundError } from "../../utils/errors.js";
+import * as repo from "../../repositories/subscription.repository.js";
+import { ALL_FEATURES, accessEndsAt, addDays, currentPeriod, daysLeft, hasUsedTrial, nextPaidStart, upcomingPeriods, type FeatureKey, type PeriodLike } from "./periods.js";
+import { bestOffer, couponProblem, priceQuote, type CouponInput, type OfferInput, type Quote } from "./pricing.js";
+import { istDate, notify } from "./subscriptionNotices.service.js";
+
+type PeriodRow = Awaited<ReturnType<typeof repo.findPeriods>>[number];
+type PlanRow = NonNullable<Awaited<ReturnType<typeof repo.findPlan>>>;
+
+export interface PeriodDto {
+  id: string;
+  planId: string;
+  planName: string;
+  planCode: string;
+  status: string;
+  source: string;
+  startAt: string;
+  endAt: string;
+  renewalReminders: boolean;
+  cancelledAt: string | null;
+  amountPaise: number;
+}
+
+export interface AccessDto {
+  /** Premium features are on (or subscriptions aren't enforced yet). */
+  active: boolean;
+  status: "TRIAL" | "ACTIVE" | "EXPIRED" | "NONE";
+  planName: string | null;
+  planCode: string | null;
+  features: string[];
+  /** When access ends, following renewals already bought. */
+  endsAt: string | null;
+  daysLeft: number;
+  /** Cancelled: access continues to endsAt, no renewal reminders. */
+  cancelAtPeriodEnd: boolean;
+}
+
+export interface SubscriptionStatusDto {
+  enforced: boolean;
+  access: AccessDto;
+  current: PeriodDto | null;
+  upcoming: PeriodDto[];
+  history: PeriodDto[];
+  trialAvailable: boolean;
+  trialDays: number;
+}
+
+const toDto = (period: PeriodRow): PeriodDto => ({
+  id: period.id,
+  planId: period.planId,
+  planName: period.plan.name,
+  planCode: period.plan.code,
+  status: period.status,
+  source: period.source,
+  startAt: period.startAt.toISOString(),
+  endAt: period.endAt.toISOString(),
+  renewalReminders: period.renewalReminders,
+  cancelledAt: period.cancelledAt?.toISOString() ?? null,
+  amountPaise: period.amountPaise,
+});
+
+export function accessFrom(periods: PeriodRow[], now: Date): AccessDto {
+  const current = currentPeriod(periods as unknown as PeriodLike[], now) as unknown as PeriodRow | null;
+  if (!current) {
+    const hadAny = periods.some((period) => period.status !== "PENDING_PAYMENT");
+    return { active: false, status: hadAny ? "EXPIRED" : "NONE", planName: null, planCode: null, features: [], endsAt: null, daysLeft: 0, cancelAtPeriodEnd: false };
+  }
+  const endsAt = accessEndsAt(periods as unknown as PeriodLike[], now);
+  // An empty feature list on a plan means every premium feature (older plans, or an admin who cleared it).
+  const features = current.plan.features.length ? current.plan.features : ALL_FEATURES;
+  return {
+    active: true,
+    status: current.status === "TRIAL" ? "TRIAL" : "ACTIVE",
+    planName: current.plan.name,
+    planCode: current.plan.code,
+    features,
+    endsAt: endsAt?.toISOString() ?? null,
+    daysLeft: daysLeft(endsAt, now),
+    cancelAtPeriodEnd: current.cancelledAt !== null && current.status !== "CANCELLED",
+  };
+}
+
+// --- premium access (cached - checked on every premium request) --------------------------------------------------
+
+const ACCESS_TTL_MS = 30_000;
+const accessCache = new Map<string, { at: number; access: Promise<AccessDto> }>();
+
+export function forgetAccess(userId: string): void {
+  accessCache.delete(userId);
+}
+export function resetAccessCache(): void {
+  accessCache.clear();
+}
+
+export function getAccess(userId: string, now = new Date()): Promise<AccessDto> {
+  const hit = accessCache.get(userId);
+  if (hit && now.getTime() - hit.at < ACCESS_TTL_MS) return hit.access;
+  const access = repo.findPeriods(repo.client(), userId).then((periods) => accessFrom(periods, now));
+  access.catch(() => accessCache.delete(userId));
+  accessCache.set(userId, { at: now.getTime(), access });
+  return access;
+}
+
+/** Whether this user may use a premium feature. Admins always may; with enforcement off, everyone may. */
+export async function canUse(user: { userId: string; role?: string }, feature: FeatureKey, now = new Date()): Promise<boolean> {
+  if (!env.subscriptions.enforce || user.role === "ADMIN") return true;
+  const access = await getAccess(user.userId, now);
+  return access.active && access.features.includes(feature);
+}
+
+/** canUse for a connection that only knows the user id (the radar socket) - the role is looked up only when needed. */
+export async function canUseById(userId: string, feature: FeatureKey, now = new Date()): Promise<boolean> {
+  if (!env.subscriptions.enforce) return true;
+  if (await canUse({ userId }, feature, now)) return true;
+  const user = await repo.findUser(repo.client(), userId).catch(() => null);
+  return user?.role === "ADMIN";
+}
+
+// --- user status & trial ------------------------------------------------------------------------------------------
+
+export async function getStatus(userId: string, now = new Date()): Promise<SubscriptionStatusDto> {
+  const db = repo.client();
+  const [periods, settings, trialPlan] = await Promise.all([repo.findPeriods(db, userId), repo.getSettings(db), repo.findTrialPlan(db)]);
+  const like = periods as unknown as PeriodLike[];
+  const current = currentPeriod(like, now) as unknown as PeriodRow | null;
+  return {
+    enforced: env.subscriptions.enforce,
+    access: accessFrom(periods, now),
+    current: current ? toDto(current) : null,
+    upcoming: (upcomingPeriods(like, now) as unknown as PeriodRow[]).map(toDto),
+    history: periods.filter((period) => period.status !== "PENDING_PAYMENT").slice(0, 30).map(toDto),
+    trialAvailable: Boolean(trialPlan?.isActive) && !hasUsedTrial(like),
+    trialDays: settings.trialDays,
+  };
+}
+
+/** Starts the one free trial an account gets. */
+export async function startTrial(userId: string, now = new Date()): Promise<SubscriptionStatusDto> {
+  const period = await repo.transaction(async (db) => {
+    const [periods, settings, plan] = await Promise.all([repo.findPeriods(db, userId), repo.getSettings(db), repo.findTrialPlan(db)]);
+    if (!plan || !plan.isActive) throw new BadRequestError("The free trial isn't available right now");
+    if (hasUsedTrial(periods as unknown as PeriodLike[])) throw new ConflictError("This account has already used its free trial");
+    if (currentPeriod(periods as unknown as PeriodLike[], now)) throw new ConflictError("You already have an active subscription");
+    const created = await repo.createPeriod(db, { userId, planId: plan.id, status: "TRIAL", source: "TRIAL", startAt: now, endAt: addDays(now, settings.trialDays), amountPaise: 0 });
+    await repo.audit(db, { userId, actorId: userId, action: "TRIAL_STARTED", details: { periodId: created.id, days: settings.trialDays } });
+    return created;
+  });
+  forgetAccess(userId);
+  await notify(userId, "TRIAL_STARTED", `${period.id}:started`, "Free trial started", `Your free trial is on until ${istDate(period.endAt)}. Every premium feature is included.`);
+  return getStatus(userId, now);
+}
+
+// --- pricing ---------------------------------------------------------------------------------------------------------
+
+/** The price this user would pay for a plan, with the coupon validated. Throws on an unusable coupon. */
+export async function quoteFor(userId: string, planId: string, couponCode: string | null | undefined, now = new Date(), db: repo.Db = repo.client()): Promise<{ plan: PlanRow; quote: Quote }> {
+  const plan = await repo.findPlan(db, planId);
+  if (!plan || !plan.isActive) throw new NotFoundError("That plan isn't available");
+  if (plan.isTrial) throw new BadRequestError("The free trial isn't bought - start it from the pricing page");
+  const [settings, offers, paidBefore] = await Promise.all([repo.getSettings(db), repo.listLiveOffers(db, now), repo.countPaidPayments(db, userId)]);
+  const isFirstPurchase = paidBefore === 0;
+  const offer = bestOffer(offers as OfferInput[], plan, { now, isFirstPurchase });
+  let coupon: CouponInput | null = null;
+  const code = couponCode?.trim();
+  if (code) {
+    const found = await repo.findCouponByCode(db, code);
+    if (!found) throw new BadRequestError("That coupon code isn't valid");
+    const userRedemptions = await repo.countUserRedemptions(db, found.id, userId);
+    const problem = couponProblem(found as CouponInput, plan, { now, isFirstPurchase, userRedemptions });
+    if (problem) throw new BadRequestError(problem);
+    coupon = found as CouponInput;
+  }
+  const quote = priceQuote({ plan, offer, coupon, taxBps: settings.taxBps, taxLabel: settings.taxLabel, allowStacking: settings.allowStacking });
+  return { plan, quote };
+}
+
+// --- activation (called by the payment service inside its transaction) ----------------------------------------------
+
+/**
+ * Turns a verified payment into access, inside the caller's transaction. A renewal starts where the paid access
+ * already bought ends (never overlapping); buying during a free trial ends the trial now.
+ */
+export async function activatePaidPeriod(db: repo.Db, input: { userId: string; plan: PlanRow; paymentId: string; couponId: string | null; amountPaise: number; now: Date }) {
+  const periods = await repo.findPeriods(db, input.userId);
+  const like = periods as unknown as PeriodLike[];
+  for (const period of periods) {
+    if (period.status === "TRIAL" && period.endAt > input.now) await repo.updatePeriod(db, period.id, { endAt: input.now, status: "EXPIRED" });
+  }
+  const startAt = nextPaidStart(like, input.now);
+  const renewal = startAt > input.now;
+  const endAt = addDays(startAt, input.plan.durationDays);
+  const pending = await repo.findPeriodByPayment(db, input.paymentId);
+  const data = { status: "ACTIVE" as const, source: "PURCHASE" as const, startAt, endAt, planId: input.plan.id, couponId: input.couponId, amountPaise: input.amountPaise, renewalReminders: true, cancelledAt: null, cancelReason: null };
+  const period = pending ? await repo.updatePeriod(db, pending.id, data) : await repo.createPeriod(db, { userId: input.userId, paymentId: input.paymentId, ...data });
+  return { period, renewal };
+}
+
+// --- cancellation ----------------------------------------------------------------------------------------------------
+
+export type CancelMode = "END_OF_PERIOD" | "IMMEDIATE";
+
+/**
+ * END_OF_PERIOD: access continues until it ends; no renewal reminders - nothing is ever charged automatically.
+ * IMMEDIATE: premium access stops now (current and already-bought future periods). Phase one has no refunds.
+ */
+export async function cancel(userId: string, mode: CancelMode, reason: string | null, actorId: string, now = new Date()): Promise<SubscriptionStatusDto> {
+  const changed = await repo.transaction(async (db) => {
+    const periods = await repo.findPeriods(db, userId);
+    const live = periods.filter((period) => (period.status === "TRIAL" || period.status === "ACTIVE") && period.endAt > now);
+    if (live.length === 0) throw new BadRequestError("There's no active subscription to cancel");
+    for (const period of live) {
+      if (mode === "END_OF_PERIOD") await repo.updatePeriod(db, period.id, { renewalReminders: false, cancelledAt: now, cancelReason: reason });
+      else await repo.updatePeriod(db, period.id, { status: "CANCELLED", cancelledAt: now, cancelReason: reason, endAt: period.startAt > now ? period.startAt : now });
+    }
+    await repo.audit(db, { userId, actorId, action: mode === "IMMEDIATE" ? "ACCESS_REVOKED" : "CANCELLED_AT_PERIOD_END", details: { periods: live.map((period) => period.id), reason } });
+    return { last: live.reduce((a, b) => (a.endAt > b.endAt ? a : b)) };
+  });
+  forgetAccess(userId);
+  const message = mode === "IMMEDIATE" ? "Premium access has been stopped. Your settings, watchlist and history are kept." : `You keep premium access until ${istDate(changed.last.endAt)}. Nothing renews automatically.`;
+  await notify(userId, "CANCELLED", `${changed.last.id}:cancel:${mode}`, "Subscription cancelled", message);
+  return getStatus(userId, now);
+}
+
+// --- admin grants ----------------------------------------------------------------------------------------------------
+
+/** A free period on a plan (e.g. a goodwill grant) - chained after any paid access, audited. */
+export async function adminGrant(userId: string, input: { planId: string; days: number; reason: string }, actorId: string, now = new Date()) {
+  const period = await repo.transaction(async (db) => {
+    const [user, plan, periods] = await Promise.all([repo.findUser(db, userId), repo.findPlan(db, input.planId), repo.findPeriods(db, userId)]);
+    if (!user) throw new NotFoundError("User not found");
+    if (!plan || plan.isTrial) throw new BadRequestError("Pick a paid plan to grant");
+    const startAt = nextPaidStart(periods as unknown as PeriodLike[], now);
+    const created = await repo.createPeriod(db, { userId, planId: plan.id, status: "ACTIVE", source: "ADMIN_GRANT", startAt, endAt: addDays(startAt, input.days), amountPaise: 0 });
+    await repo.audit(db, { userId, actorId, action: "ACCESS_GRANTED", details: { periodId: created.id, planId: plan.id, days: input.days, reason: input.reason } });
+    return created;
+  });
+  forgetAccess(userId);
+  await notify(userId, "ACCESS_GRANTED", `${period.id}:granted`, "Premium access added", `${period.plan.name} access was added to your account, until ${istDate(period.endAt)}.`);
+  return period;
+}
+
+/** Adds days to the end of the user's access (the last period in the chain), audited. */
+export async function adminExtend(userId: string, input: { days: number; reason: string }, actorId: string, now = new Date()) {
+  const period = await repo.transaction(async (db) => {
+    const periods = await repo.findPeriods(db, userId);
+    const live = periods.filter((p) => (p.status === "TRIAL" || p.status === "ACTIVE") && p.endAt > now);
+    if (live.length === 0) throw new BadRequestError("No active access to extend - grant a plan instead");
+    const last = live.reduce((a, b) => (a.endAt > b.endAt ? a : b));
+    const updated = await repo.updatePeriod(db, last.id, { endAt: addDays(last.endAt, input.days) });
+    await repo.audit(db, { userId, actorId, action: "ACCESS_EXTENDED", details: { periodId: last.id, days: input.days, from: last.endAt.toISOString(), to: updated.endAt.toISOString(), reason: input.reason } });
+    return updated;
+  });
+  forgetAccess(userId);
+  await notify(userId, "ACCESS_GRANTED", `${period.id}:extended:${period.endAt.toISOString()}`, "Access extended", `Your premium access now runs until ${istDate(period.endAt)}.`);
+  return period;
+}
+
+// --- sweep: expiries, reminders, abandoned orders ----------------------------------------------------------------------
+
+export async function runSubscriptionSweep(now = new Date()): Promise<{ expired: number; reminders: number; abandoned: number }> {
+  const db = repo.client();
+  const settings = await repo.getSettings(db);
+
+  // 1. Periods past their end stop being "live" rows.
+  const lapsed = await repo.findLapsedPeriods(db, now);
+  if (lapsed.length) await repo.markPeriodsExpired(db, lapsed.map((period) => period.id));
+  for (const userId of new Set(lapsed.map((period) => period.userId))) {
+    forgetAccess(userId);
+    const periods = await repo.findPeriods(db, userId);
+    // Still covered by a renewal or grant - nothing to tell them.
+    if (currentPeriod(periods as unknown as PeriodLike[], now)) continue;
+    const last = lapsed.filter((period) => period.userId === userId).reduce((a, b) => (a.endAt > b.endAt ? a : b));
+    const trial = last.source === "TRIAL";
+    await notify(userId, "EXPIRED", `${last.id}:expired`, trial ? "Free trial ended" : "Subscription expired", trial ? "Your free trial has ended. Choose a plan to keep using the Radar and premium tools - your settings and history are kept." : "Your premium access has ended. Renew any time - your settings, watchlist and history are kept.");
+  }
+
+  // 2. Reminders before the end of access (only for the end of the chain - not a period a renewal follows).
+  const maxDays = Math.max(settings.trialReminderDays, ...settings.paidReminderDays, 0);
+  let reminders = 0;
+  const ending = await repo.findPeriodsEndingBetween(db, now, addDays(now, maxDays));
+  for (const period of ending) {
+    if (!period.renewalReminders) continue;
+    const periods = await repo.findPeriods(db, period.userId);
+    const chainEnd = accessEndsAt(periods as unknown as PeriodLike[], now);
+    if (!chainEnd || chainEnd.getTime() !== period.endAt.getTime()) continue;
+    const left = daysLeft(period.endAt, now);
+    if (period.source === "TRIAL") {
+      if (left <= settings.trialReminderDays && (await notify(period.userId, "TRIAL_ENDING", `${period.id}:trial-ending`, "Free trial ending soon", `Your free trial ends on ${istDate(period.endAt)}. Pick a plan to keep premium access without a break.`))) reminders++;
+      continue;
+    }
+    // The tightest reminder due now (1 before 3 before 7), each sent once.
+    const due = [...settings.paidReminderDays].sort((a, b) => a - b).find((day) => left <= day);
+    if (due !== undefined && (await notify(period.userId, "RENEWAL_REMINDER", `${period.id}:remind:${due}`, `Subscription ends in ${left} day${left === 1 ? "" : "s"}`, `Your ${period.plan.name} plan ends on ${istDate(period.endAt)}. Renew now - the new period starts when this one ends, so no days are lost.`))) reminders++;
+  }
+
+  // 3. Orders never paid: the placeholder period is dropped and the payment marked abandoned.
+  const before = new Date(now.getTime() - env.subscriptions.pendingOrderTtlMs);
+  let abandoned = 0;
+  for (const period of await repo.findStalePending(db, before)) {
+    await repo.updatePeriod(db, period.id, { status: "CANCELLED", cancelledAt: now, cancelReason: "Payment not completed" });
+    abandoned++;
+  }
+  for (const payment of await repo.findStaleCreatedPayments(db, before)) await repo.markPaymentFailed(db, payment.id, "Payment not completed in time");
+
+  if (lapsed.length || reminders || abandoned) logger.info({ expired: lapsed.length, reminders, abandoned }, "Subscription sweep");
+  return { expired: lapsed.length, reminders, abandoned };
+}

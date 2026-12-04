@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Build & TypeScript
+dist/
+build/
+*.tsbuildinfo
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Logs & Runtime Storage
+*.log
+logs/
+storage/
+
+# Testing & Coverage
+tests/
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Images
+*.png
+*.jpeg
+*.jpg
+
+# Docs, Reports & Research
+reports/
+docs/
+research/
+audit/
+*.pdf
+*.xlsx
+TRADEBUDDY_CLIENT_MEETING_SIMPLE_GUIDE.md
+rulebook-mapping.md

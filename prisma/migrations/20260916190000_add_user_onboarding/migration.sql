@@ -1,0 +1,9 @@
+CREATE TYPE "OnboardingStatus" AS ENUM ('NOT_STARTED', 'IN_PROGRESS', 'COMPLETED');
+CREATE TYPE "OnboardingStep" AS ENUM ('WELCOME', 'SUBSCRIPTION', 'UPSTOX_CONNECTION', 'SETTINGS', 'COMPLETED');
+
+ALTER TABLE "User"
+ADD COLUMN "onboardingStatus" "OnboardingStatus" NOT NULL DEFAULT 'NOT_STARTED',
+ADD COLUMN "onboardingStep" "OnboardingStep" NOT NULL DEFAULT 'WELCOME',
+ADD COLUMN "subscriptionStatus" TEXT NOT NULL DEFAULT 'NONE',
+ADD COLUMN "subscriptionPlanId" TEXT,
+ADD COLUMN "settingsCompleted" BOOLEAN NOT NULL DEFAULT false;

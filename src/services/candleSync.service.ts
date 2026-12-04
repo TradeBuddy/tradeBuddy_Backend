@@ -1,0 +1,308 @@
+import { env } from "../config/env.js";
+import { logger } from "../utils/logger.js";
+import { BadRequestError, NotFoundError } from "../utils/errors.js";
+import { CANDLE_INTERVALS, isCandleInterval, type CandleInterval } from "../constants/candleIntervals.js";
+import { mapCandleTuple } from "../integrations/upstox/upstox.mapper.js";
+import * as upstoxClient from "../integrations/upstox/upstox.client.js";
+import * as instrumentRepository from "../repositories/instrument.repository.js";
+import * as candleRepository from "../repositories/candle.repository.js";
+import { DEFAULT_TIMEFRAME_PROFILES, TIMEFRAME_LOOKBACK_DAYS, type Timeframe } from "./traderProfile.js";
+import { MIN_ANALYSIS_BARS } from "./timeframeAnalysis.js";
+
+export interface CandleSyncResult {
+  instrumentKey: string;
+  interval: CandleInterval;
+  mode: "backfill" | "incremental";
+  chunksFetched: number;
+  chunksFailed: number;
+  candlesStored: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function toDateOnly(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+/** Splits [from, to] into ascending chunkDays-sized windows - Upstox's date params are inclusive day boundaries. */
+export function buildDateChunks(
+  from: Date,
+  to: Date,
+  chunkDays: number
+): Array<{ from: string; to: string }> {
+  const chunks: Array<{ from: string; to: string }> = [];
+  let chunkStart = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate()));
+  const end = new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate()));
+
+  while (chunkStart <= end) {
+    const chunkEnd = new Date(chunkStart);
+    chunkEnd.setUTCDate(chunkEnd.getUTCDate() + chunkDays - 1);
+    if (chunkEnd > end) {
+      chunkEnd.setTime(end.getTime());
+    }
+
+    chunks.push({ from: toDateOnly(chunkStart), to: toDateOnly(chunkEnd) });
+
+    chunkStart = new Date(chunkEnd);
+    chunkStart.setUTCDate(chunkStart.getUTCDate() + 1);
+  }
+
+  return chunks;
+}
+
+/**
+ * Backfills or incrementally updates stored candles for one
+ * instrument+interval. Safe to call repeatedly: if no candles are stored
+ * yet it runs a chunked, rate-limited backfill; if some are already
+ * stored it only fetches from the latest stored candle onward. Duplicate
+ * protection is handled at the repository layer (createMany +
+ * skipDuplicates), so overlapping ranges are harmless.
+ *
+ * `maxLookbackDays`, when given, caps how far back a *fresh* backfill
+ * goes (still never more than historicalYears) - the on-demand lazy sync
+ * triggered by someone just opening a chart passes a small cap here, so
+ * clicking "1m" doesn't kick off a 2-year, 1-minute-candle backfill just
+ * to render the last couple of days. The explicit CLI backfill
+ * (scripts/syncCandles.ts) omits it and gets the full historicalYears.
+ */
+export async function syncHistoricalCandles(
+  instrumentKey: string,
+  interval: string,
+  accessToken: string,
+  options?: { maxLookbackDays?: number; fromDate?: Date }
+): Promise<CandleSyncResult> {
+  if (!isCandleInterval(interval)) {
+    throw new BadRequestError(`Unsupported candle interval: ${interval}`);
+  }
+
+  const config = CANDLE_INTERVALS[interval];
+
+  const instrument = await instrumentRepository.findByInstrumentKey(instrumentKey);
+  if (!instrument) {
+    throw new NotFoundError(`Instrument '${instrumentKey}' not found`);
+  }
+
+  const latest = await candleRepository.findLatestTimestamp(instrument.id, interval);
+  const today = new Date();
+  const mode: CandleSyncResult["mode"] = latest ? "incremental" : "backfill";
+
+  // fromDate forces a ranged fetch even when candles exist - used to fill a
+  // window that's too thin (re-keyed instrument, old history); duplicates
+  // are skipped at the repository layer.
+  const rangeStart = options?.fromDate
+    ? options.fromDate
+    : latest
+    ? latest
+    : (() => {
+        const fullHistoryStart = new Date(today);
+        fullHistoryStart.setUTCFullYear(fullHistoryStart.getUTCFullYear() - env.candle.historicalYears);
+
+        if (!options?.maxLookbackDays) {
+          return fullHistoryStart;
+        }
+
+        const cappedStart = new Date(today);
+        cappedStart.setUTCDate(cappedStart.getUTCDate() - options.maxLookbackDays);
+
+        // The cap only ever shortens the range, never extends it past historicalYears.
+        return cappedStart > fullHistoryStart ? cappedStart : fullHistoryStart;
+      })();
+
+  const chunks = buildDateChunks(rangeStart, today, config.chunkDays);
+
+  let chunksFetched = 0;
+  let chunksFailed = 0;
+  let candlesStored = 0;
+
+  logger.info(
+    {
+      instrumentKey,
+      interval,
+      mode,
+      chunkCount: chunks.length,
+      from: toDateOnly(rangeStart),
+      to: toDateOnly(today),
+    },
+    "Starting candle sync"
+  );
+
+  for (const chunk of chunks) {
+    try {
+      const response = await upstoxClient.getHistoricalCandles(
+        instrument.instrumentKey,
+        config.unit,
+        config.value,
+        chunk.to,
+        chunk.from,
+        accessToken
+      );
+
+      const candles = (response.data?.candles ?? []).map(mapCandleTuple);
+
+      if (candles.length > 0) {
+        candlesStored += await candleRepository.upsertMany(instrument.id, interval, candles);
+      }
+
+      chunksFetched += 1;
+    } catch (error) {
+      // One bad chunk (a transient Upstox error, a rate-limit hit) doesn't
+      // abort the whole backfill - log it and keep going with the rest of
+      // the date range, matching the rest of this codebase's tolerance
+      // for partial failures in multi-step sync jobs.
+      chunksFailed += 1;
+      logger.error(
+        { error, instrumentKey, interval, chunk },
+        "Candle chunk sync failed - continuing with next chunk"
+      );
+    }
+
+    if (chunks.length > 1) {
+      await sleep(env.candle.requestDelayMs);
+    }
+  }
+
+  if (config.supportsIntraday) {
+    try {
+      const intraday = await upstoxClient.getIntradayCandles(
+        instrument.instrumentKey,
+        config.unit,
+        config.value,
+        accessToken
+      );
+
+      const candles = (intraday.data?.candles ?? []).map(mapCandleTuple);
+
+      if (candles.length > 0) {
+        candlesStored += await candleRepository.upsertMany(instrument.id, interval, candles);
+      }
+    } catch (error) {
+      logger.error({ error, instrumentKey, interval }, "Intraday candle sync failed");
+    }
+  }
+
+  logger.info(
+    { instrumentKey, interval, mode, chunksFetched, chunksFailed, candlesStored },
+    "Candle sync finished"
+  );
+
+  return { instrumentKey, interval, mode, chunksFetched, chunksFailed, candlesStored };
+}
+
+/**
+ * Re-syncs every instrument+interval pair that already has at least one
+ * stored candle (i.e. was explicitly backfilled at some point). Never
+ * starts a fresh 2-year backfill for an instrument that's never been
+ * synced - that only happens via an explicit `syncHistoricalCandles` call
+ * (the CLI script), not automatically. Intended for a periodic background
+ * job to keep already-tracked candles current.
+ */
+export async function runIncrementalSyncForTrackedCandles(accessToken: string): Promise<void> {
+  const pairs = await candleRepository.findDistinctSyncedPairs();
+
+  for (const pair of pairs) {
+    if (!isCandleInterval(pair.interval)) {
+      continue;
+    }
+
+    const instrument = await instrumentRepository.findById(pair.instrumentId);
+    if (!instrument) {
+      continue;
+    }
+
+    try {
+      await syncHistoricalCandles(instrument.instrumentKey, pair.interval, accessToken);
+    } catch (error) {
+      logger.error(
+        { error, instrumentKey: instrument.instrumentKey, interval: pair.interval },
+        "Periodic candle sync failed for instrument"
+      );
+    }
+  }
+}
+
+/**
+ * Every timeframe a trader-type profile reads, over the window the timeframe engine reads it, with the
+ * MIN_ANALYSIS_BARS it needs (4h is built from 1h: four hourly bars per 4h bar, as timeframeSignal's thin check).
+ * Without it a stock's first reads on 1m/5m/15m, 4h, 1W or 1M are INSUFFICIENT - an AVOID (DATA) verdict on the
+ * radar - until an on-demand fetch, queued one symbol at a time, reaches it.
+ */
+function timeframeHistory(): Array<{ interval: string; lookbackDays: number; minBars: number }> {
+  const needs = new Map<string, { interval: string; lookbackDays: number; minBars: number }>();
+  for (const tf of new Set<Timeframe>(Object.values(DEFAULT_TIMEFRAME_PROFILES).flatMap((profile) => [profile.primary, profile.confirmation, profile.entry]))) {
+    const need = { interval: tf === "4hour" ? "1hour" : tf, lookbackDays: TIMEFRAME_LOOKBACK_DAYS[tf], minBars: MIN_ANALYSIS_BARS * (tf === "4hour" ? 4 : 1) };
+    // 1h and 4h read the same hourly window - one need, with the larger bar count.
+    const key = `${need.interval}|${need.lookbackDays}`;
+    needs.set(key, { ...need, minBars: Math.max(need.minBars, needs.get(key)?.minBars ?? 0) });
+  }
+  return [...needs.values()];
+}
+
+/**
+ * What the radar reads per tracked underlying, and the least it needs in
+ * that window: ~400 days of daily bars (about 270 sessions - SMA200, ADX, a
+ * year of vol rank), the last 10 days of hourly bars, and each trader-type
+ * timeframe's history.
+ */
+const REQUIRED_HISTORY: Array<{ interval: string; lookbackDays: number; minBars: number }> = [
+  { interval: "day", lookbackDays: 400, minBars: 200 },
+  { interval: "1hour", lookbackDays: 10, minBars: 6 },
+  ...timeframeHistory().filter((need) => !(need.interval === "day" && need.lookbackDays <= 400)),
+];
+
+/** A pair that was just fetched and is still thin (a new listing) isn't re-fetched every tick. */
+const RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
+const lastAttempt = new Map<string, number>();
+
+let historyCheckRunning = false;
+
+/** Test hook. */
+export function resetRequiredHistoryState(): void {
+  lastAttempt.clear();
+  historyCheckRunning = false;
+}
+
+/**
+ * Self-healing history: any tracked underlying (and India VIX, the index
+ * IV-rank source) whose ACTIVE instrument row has too few candles inside
+ * the window the radar reads gets that window fetched. Counting the window
+ * (not "any candle ever") also covers a re-keyed instrument whose history
+ * sits on its old, now-inactive row, and history that stopped long ago.
+ * Without this the radar answers INSUFFICIENT_HISTORY ("0/50 bars") for
+ * every symbol until someone runs `npm run sync:candles` by hand.
+ * Overlapping calls are skipped; a pair still thin after a fetch waits 24h.
+ * Returns how many instrument/interval pairs were fetched.
+ */
+export async function ensureRequiredHistory(accessToken: string, now = new Date()): Promise<number> {
+  if (historyCheckRunning) return 0;
+  historyCheckRunning = true;
+  let backfilled = 0;
+  try {
+    const tracked = await instrumentRepository.findTrackedUnderlyings();
+    const vix = await instrumentRepository.findBySymbol("INDIA VIX").catch(() => null);
+    const instruments = vix && !tracked.some((instrument) => instrument.id === vix.id) ? [...tracked, vix] : tracked;
+
+    for (const instrument of instruments) {
+      for (const { interval, lookbackDays, minBars } of REQUIRED_HISTORY) {
+        // VIX only feeds the daily IV rank.
+        if (instrument.id === vix?.id && interval !== "day") continue;
+        const windowStart = new Date(now.getTime() - lookbackDays * 86_400_000);
+        if ((await candleRepository.countInRange(instrument.id, interval, windowStart, now)) >= minBars) continue;
+        const key = `${instrument.id}|${interval}|${lookbackDays}`;
+        if (now.getTime() - (lastAttempt.get(key) ?? 0) < RETRY_AFTER_MS) continue;
+        lastAttempt.set(key, now.getTime());
+        try {
+          await syncHistoricalCandles(instrument.instrumentKey, interval, accessToken, { fromDate: windowStart });
+          backfilled++;
+        } catch (error) {
+          logger.error({ error, instrumentKey: instrument.instrumentKey, interval }, "Required-history backfill failed for instrument");
+        }
+      }
+    }
+    if (backfilled > 0) logger.info({ backfilled }, "Backfilled missing candle history for tracked underlyings");
+    return backfilled;
+  } finally {
+    historyCheckRunning = false;
+  }
+}

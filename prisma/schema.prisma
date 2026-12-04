@@ -165,6 +165,9 @@ model User {
   // until this is set.
   hasAcknowledgedRisk Boolean   @default(false)
   riskAcknowledgedAt  DateTime?
+  /// Terms of Use + Privacy Policy acceptance (recorded when onboarding starts); termsVersion is the policy date.
+  termsAcceptedAt     DateTime?
+  termsVersion        String?
 
   onboardingStatus   OnboardingStatus @default(NOT_STARTED)
   onboardingStep     OnboardingStep   @default(WELCOME)
@@ -246,6 +249,36 @@ model BrokerConnection {
 
   @@unique([userId, broker])
   @@index([userId])
+  @@index([upstoxUserId])
+}
+
+/// The central Upstox accounts every user's live market data runs on - up to
+/// three, tried in slot order: the shared feed uses the lowest slot whose
+/// token works and fails over to the next when it is rejected or keeps
+/// failing (centralAccounts.service.ts). Not tied to any user's own
+/// connection; an admin connects each slot from the admin console.
+/// apiKey/apiSecretEnc: that slot's own Upstox API app (Indie apps only let
+/// their creator sign in); null = the server's UPSTOX_CLIENT_ID app.
+model CentralBrokerAccount {
+  id                 String                 @id @default(cuid())
+  /// 1 = primary, 2 = first backup, 3 = second backup.
+  slot               Int                    @unique
+  broker             String                 @default("UPSTOX")
+  accessToken        String?
+  tokenExpiresAt     DateTime?
+  status             BrokerConnectionStatus @default(DISCONNECTED)
+  /// Upstox UCC - how the token webhook identifies the account.
+  upstoxUserId       String?
+  apiKey             String?
+  apiSecretEnc       String?
+  connectedAt        DateTime?
+  lastTokenUpdatedAt DateTime?
+  /// Why the feed last left this slot (token rejected, feed kept failing).
+  lastFailureAt      DateTime?
+  lastFailureReason  String?
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+
   @@index([upstoxUserId])
 }
 

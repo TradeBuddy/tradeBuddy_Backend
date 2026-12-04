@@ -8,13 +8,15 @@ import type { BrokerConnectionDto, LoginUrlResponseDto, UpstoxAccessTokenWebhook
 import * as connectionRepository from "../repositories/connection.repository.js";
 import * as upstoxService from "../integrations/upstox/upstox.service.js";
 import * as upstoxAppService from "./upstoxApp.service.js";
-import * as marketService from "./market.service.js";
-import { notifyLiveAccessChanged } from "./liveAccess.service.js";
+import * as centralAccounts from "./centralAccounts.service.js";
+import { isCentralSlot } from "../repositories/centralAccount.repository.js";
 
 const STATE_TOKEN_EXPIRY = "10m";
 
 interface OAuthState {
   userId: string;
+  /** Set when this login is for one of the central accounts (centralAccounts.service.ts). */
+  slot?: number;
 }
 
 function toDto(connection: {
@@ -47,9 +49,21 @@ export async function getLoginUrl(userId: string): Promise<LoginUrlResponseDto> 
   return { loginUrl: upstoxService.buildLoginUrl(state, app) };
 }
 
-export async function handleCallback(code: string, state: string): Promise<BrokerConnectionDto> {
+/**
+ * The Upstox OAuth callback. A login started from the admin console for a
+ * central account carries its slot in the state and is stored there (the
+ * live data every user sees); anything else is that user's own connection,
+ * which no longer feeds live data.
+ */
+export async function handleCallback(code: string, state: string): Promise<{ slot: number | null }> {
   try {
-    const { userId } = jwt.verify(state, env.jwt.secret) as OAuthState;
+    const { userId, slot } = jwt.verify(state, env.jwt.secret) as OAuthState;
+
+    if (slot !== undefined) {
+      if (!isCentralSlot(slot)) throw new BadRequestError("Invalid central account");
+      await centralAccounts.completeSlotLogin(slot, code);
+      return { slot };
+    }
 
     // Must be the same app the login URL was built with - the code is only valid for that client_id.
     const app = await upstoxAppService.resolveApp(userId);
@@ -69,20 +83,14 @@ export async function handleCallback(code: string, state: string): Promise<Broke
       ? new Date(Date.now() + expiresInSeconds * 1000)
       : null;
 
-    const connection = await connectionRepository.upsert({
+    await connectionRepository.upsert({
       userId,
       accessToken,
       tokenExpiresAt,
       upstoxUserId,
     });
 
-    // The upstream feed is a single shared connection, started once by
-    // whichever user connects first - but who may *see* its data is per user
-    // (see liveAccess.service.ts), so tell any open sockets this user is in.
-    void marketService.ensureLiveFeedStarted(accessToken);
-    notifyLiveAccessChanged(userId);
-
-    return toDto(connection);
+    return { slot: null };
   } catch (error) {
     logger.error({ error }, "Failed to handle Upstox OAuth callback");
 
@@ -104,28 +112,16 @@ export async function getStatus(userId: string): Promise<BrokerConnectionDto> {
   return toDto(connection);
 }
 
+/** A user's own connection - it doesn't feed live data (only the central accounts do), so nothing else changes. */
 export async function disconnect(userId: string): Promise<void> {
   await connectionRepository.updateStatus(userId, "DISCONNECTED");
-
-  // Cut this user's live data off immediately on any open websocket.
-  notifyLiveAccessChanged(userId);
-
-  // The shared feed may be running on this very user's token. Hand it to
-  // another connected user if there is one; otherwise stop it, so nothing
-  // keeps streaming after the last account has disconnected.
-  const remaining = await connectionRepository.findAnyConnected();
-  if (remaining) {
-    void marketService.ensureLiveFeedStarted(remaining.accessToken);
-  } else {
-    marketService.stopLiveFeed();
-  }
 }
 
 export async function getAccessToken(userId: string): Promise<string> {
   const connection = await connectionRepository.findActiveByUserId(userId);
 
   if (!connection || connection.status !== "CONNECTED") {
-    throw new NotFoundError("No active broker connection. Please connect your broker account.");
+    throw new NotFoundError("No broker account is linked to this user. Please contact your admin.");
   }
 
   return connection.accessToken;
@@ -166,6 +162,12 @@ function parseUpstoxTimestamp(value: string | undefined): Date | null {
  * creating anything new or corrupting the stored token.
  */
 export async function handleAccessTokenWebhookEvent(payload: UpstoxAccessTokenWebhookInput): Promise<void> {
+  // A token for one of the central accounts (matched by Upstox user + that slot's app) - the feed picks it up.
+  if (await centralAccounts.applyWebhookToken(payload, parseUpstoxTimestamp(payload.expires_at))) {
+    logger.info({ upstoxUserId: payload.user_id }, "Upstox token for a central account received through webhook");
+    return;
+  }
+
   // null = the server's default app (any connection); a list = the users who registered this client_id as their own app.
   const ownerUserIds = payload.client_id === env.upstox.clientId ? null : await upstoxAppService.userIdsForClientId(payload.client_id);
   if (ownerUserIds && ownerUserIds.length === 0) {
@@ -188,11 +190,6 @@ export async function handleAccessTokenWebhookEvent(payload: UpstoxAccessTokenWe
     logger.warn({ upstoxUserId: payload.user_id }, "Upstox Access Token webhook received for an Upstox account with no matching TradeBuddy connection");
     throw new NotFoundError("No TradeBuddy broker connection found for this Upstox account");
   }
-
-  // Same reasoning as handleCallback's own call above - whichever
-  // connection's token was just refreshed can re-arm the shared live feed.
-  void marketService.ensureLiveFeedStarted(payload.access_token);
-  notifyLiveAccessChanged(updated.userId);
 
   logger.info({ upstoxUserId: payload.user_id, userId: updated.userId }, "Upstox token received through webhook");
 }

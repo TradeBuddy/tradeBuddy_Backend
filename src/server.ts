@@ -18,9 +18,11 @@ import * as radarSignals from "./services/radarSignals.service.js";
 import { startUpstoxAutoLogin, stopUpstoxAutoLogin } from "./services/upstoxAutoLogin.service.js";
 import { startEndOfDayReportScheduler, stopEndOfDayReportScheduler } from "./services/endOfDayReport.service.js";
 import * as connectionRepository from "./repositories/connection.repository.js";
+import * as centralAccounts from "./services/centralAccounts.service.js";
 import * as upstoxClient from "./integrations/upstox/upstox.client.js";
 import { applyBrokerCalendar, parseBrokerHolidays } from "./services/exchangeCalendar.js";
-import { syncInstruments } from "./services/instrumentSync.service.js";
+import { ensureInstrumentsFresh, onInstrumentsSynced } from "./services/instrumentSync.service.js";
+import { resetUniverseCache } from "./services/radarSelection.service.js";
 import { ensureRequiredHistory, runIncrementalSyncForTrackedCandles } from "./services/candleSync.service.js";
 import { startFuturesWorkers } from "./modules/futures/workers/futures.workers.js";
 import { startRealCloseWorker } from "./modules/optionsRealBacktest/closeBuilder.js";
@@ -215,10 +217,20 @@ async function main(): Promise<void> {
   // authorizing the websocket), flag whichever connection owns that dead
   // token as EXPIRED so the UI stops claiming "Connected" and prompts a
   // fresh OAuth login instead of silently returning zero opportunities.
+  // Upstox rejected the feed's token: flag it, and fail over to the next central account (1 → 2 → 3).
   upstoxMarketFeed.upstoxFeedEmitter.on("auth-expired", (token: string) => {
     marketService.markLiveFeedStopped();
     connectionRepository.markExpiredByAccessToken(token).catch((error) => {
       logger.error({ error }, "Failed to mark expired broker connection after auth failure");
+    });
+    centralAccounts.reportFeedFailure(token, "auth").catch((error) => {
+      logger.error({ error }, "Central account failover after a rejected token failed");
+    });
+  });
+  // The feed keeps failing to connect on this token - try the next central account while it cools down.
+  upstoxMarketFeed.upstoxFeedEmitter.on("unhealthy", (token: string) => {
+    centralAccounts.reportFeedFailure(token, "unhealthy").catch((error) => {
+      logger.error({ error }, "Central account failover after repeated feed failures failed");
     });
   });
 
@@ -274,11 +286,21 @@ async function main(): Promise<void> {
       .catch((error) => logger.warn({ error }, "Startup strategy-verdict check failed"));
   }, 60_000).unref();
 
-  const instrumentSyncInterval = setInterval(() => {
-    syncInstruments().catch((error) => {
-      logger.error({ error }, "Periodic instrument sync failed");
+  // Instrument list (stocks, indices, F&O contracts) from Upstox's public master file - no login needed. Synced at
+  // startup when it's empty or stale, then checked hourly; each sync feeds new instruments to the live feed and
+  // the radar's stock list without a restart.
+  const stopSyncListener = onInstrumentsSynced(async () => {
+    resetUniverseCache();
+    const subscribed = await marketService.subscribeTrackedInstruments();
+    void registerTracked();
+    logger.info({ subscribed }, "Instruments synced - live feed and radar stock list refreshed");
+  });
+  const checkInstruments = () =>
+    ensureInstrumentsFresh(env.instrumentSyncIntervalMs).catch((error) => {
+      logger.error({ error }, "Instrument sync failed");
     });
-  }, env.instrumentSyncIntervalMs);
+  void checkInstruments();
+  const instrumentSyncInterval = setInterval(() => void checkInstruments(), 60 * 60_000);
 
   // Every tick: tracked underlyings with NO history for an interval the
   // radar reads get a bounded backfill (~400 days daily, 10 days hourly) -
@@ -348,12 +370,9 @@ async function main(): Promise<void> {
   // Additive: closing option quotes for the real-price options backtest (own table; OptionDailyQuote untouched).
   const stopRealCloseWorker = startRealCloseWorker();
 
-  // Resume the shared live feed on restart using any already-connected
-  // broker, instead of waiting for a fresh OAuth round-trip.
-  const existingConnection = await connectionRepository.findAnyConnected();
-  if (existingConnection) {
-    void marketService.ensureLiveFeedStarted(existingConnection.accessToken);
-  }
+  // Resume the shared live feed on restart on the best central account
+  // (1 → 2 → 3), and keep re-checking it once a minute for failover/recovery.
+  centralAccounts.startFailoverWatchdog();
 
   httpServer.listen(env.port, () => {
     logger.info(`TradeBuddy backend listening on port ${env.port}`);
@@ -362,6 +381,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     logger.info(`Received ${signal}, shutting down gracefully`);
 
+    centralAccounts.stopFailoverWatchdog();
     clearInterval(snapshotInterval);
     clearInterval(subscriptionInterval);
     stopSnapshotArchive();
@@ -369,6 +389,7 @@ async function main(): Promise<void> {
     stopOptionHistory();
     stopStrategyValidation();
     clearInterval(instrumentSyncInterval);
+    stopSyncListener();
     clearInterval(candleSyncInterval);
     clearInterval(economicCalendarInterval);
     stopFuturesWorkers();

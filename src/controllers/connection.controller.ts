@@ -5,10 +5,13 @@ import type { OAuthCallbackQuery, UpstoxAccessTokenWebhookInput, UpstoxAppInput,
 import * as connectionService from "../services/connection.service.js";
 import * as autoLoginService from "../services/upstoxAutoLogin.service.js";
 import * as upstoxAppService from "../services/upstoxApp.service.js";
+import * as liveAccessService from "../services/liveAccess.service.js";
+import * as centralAccounts from "../services/centralAccounts.service.js";
+import { isCentralSlot, type CentralSlot } from "../repositories/centralAccount.repository.js";
 import { BadRequestError } from "../utils/errors.js";
 import { env } from "../config/env.js";
 
-const UPSTOX_ONBOARDING_PATH = "/onboarding/upstox";
+const ADMIN_RETURN_PATH = "/admin";
 
 export async function getLoginUrl(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   try {
@@ -21,9 +24,10 @@ export async function getLoginUrl(req: AuthenticatedRequest, res: Response, next
 }
 
 export async function handleCallback(req: Request, res: Response, _next: NextFunction) {
-  // Upstox redirects the user's browser here directly (not an XHR from the
-  // SPA), so this must end in a redirect back to the frontend - returning
-  // JSON leaves the user stranded on the API's own origin/port.
+  // Upstox redirects the browser here directly (not an XHR from the SPA), so
+  // this must end in a redirect back to the frontend. Only admins connect
+  // Upstox (the central account every user's live data runs on), so both
+  // outcomes land on the admin console.
   try {
     const { code, state } = req.query as unknown as OAuthCallbackQuery & { state?: string };
 
@@ -33,12 +37,10 @@ export async function handleCallback(req: Request, res: Response, _next: NextFun
 
     await connectionService.handleCallback(code, state);
 
-    return res.redirect(`${env.frontendUrl}${UPSTOX_ONBOARDING_PATH}?connected=1`);
+    return res.redirect(`${env.frontendUrl}${ADMIN_RETURN_PATH}?upstox=connected`);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to connect broker";
-    return res.redirect(
-      `${env.frontendUrl}${UPSTOX_ONBOARDING_PATH}?error=${encodeURIComponent(message)}`
-    );
+    return res.redirect(`${env.frontendUrl}${ADMIN_RETURN_PATH}?upstox_error=${encodeURIComponent(message)}`);
   }
 }
 
@@ -46,6 +48,17 @@ export async function getStatus(req: AuthenticatedRequest, res: Response, next: 
   try {
     const status = await connectionService.getStatus(req.user!.userId);
     return sendSuccess(res, status, "Connection status fetched successfully");
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
+
+/** Whether live market data is on for this user, and whether it comes from the central account or their own. */
+export async function getLiveDataStatus(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const status = await liveAccessService.getLiveDataStatus(req.user!.userId);
+    return sendSuccess(res, status, "Live data status fetched successfully");
   } catch (error) {
     next(error);
     return;
@@ -137,3 +150,23 @@ export const saveUpstoxApp = autoLoginHandler(
   "Upstox app saved"
 );
 export const deleteUpstoxApp = autoLoginHandler((req) => upstoxAppService.removeApp(req.user!.userId), "Upstox app removed");
+
+// ---- The three central Upstox accounts (admin only) - see centralAccounts.service.ts.
+
+function slotParam(req: Request): CentralSlot {
+  const slot = Number(req.params.slot);
+  if (!isCentralSlot(slot)) throw new BadRequestError("Central account must be 1, 2 or 3");
+  return slot;
+}
+
+export const listCentralAccounts = autoLoginHandler(() => centralAccounts.listSlots(), "Central accounts fetched");
+export const getCentralLoginUrl = autoLoginHandler(
+  (req) => centralAccounts.getSlotLoginUrl(req.user!.userId, slotParam(req)),
+  "Login URL generated successfully"
+);
+export const disconnectCentralAccount = autoLoginHandler((req) => centralAccounts.disconnectSlot(slotParam(req)), "Central account disconnected");
+export const saveCentralApp = autoLoginHandler(
+  (req) => centralAccounts.saveSlotApp(slotParam(req), req.body as UpstoxAppInput),
+  "Central account Upstox app saved"
+);
+export const removeCentralApp = autoLoginHandler((req) => centralAccounts.removeSlotApp(slotParam(req)), "Central account Upstox app removed");

@@ -73,7 +73,7 @@ export function futuresHistoryPlan(): Array<{ interval: "day" | "1hour" | "15min
 export async function startHistoryLoad(userId: string, years: number, source: "SPOT" | "FUTURES" = "SPOT"): Promise<HistoryJobStatus> {
   if (job.running) throw new ConflictError("Price history is already loading - it continues in the background");
   const connection = await connectionRepository.findActiveByUserId(userId);
-  if (!connection?.accessToken) throw new AppError("Connect your Upstox account to load price history", 400, "BROKER_NOT_CONNECTED");
+  if (!connection?.accessToken) throw new AppError("Price history needs live market data, which is unavailable right now. Please contact your admin.", 400, "BROKER_NOT_CONNECTED");
   if (connection.tokenExpiresAt && connection.tokenExpiresAt.getTime() <= Date.now()) throw new AppError(SESSION_EXPIRED, 400, "BROKER_SESSION_EXPIRED");
   const symbols = source === "FUTURES" ? await futuresContractKeys() : await underlyingKeys();
   if (!symbols.length) throw new BadRequestError("No futures underlyings found - the instrument list hasn't synced yet");

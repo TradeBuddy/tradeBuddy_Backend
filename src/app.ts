@@ -49,9 +49,11 @@ export function createApp(): Express {
   });
 
   // Admin accounts get the admin console only - every trader feature refuses an admin token.
+  // /api/v1/connection is not here: its routes are admin-only (the central Upstox accounts), except
+  // live-status, which every user reads.
   app.use(
     [
-      "/api/v1/market", "/api/v1/instruments", "/api/v1/option-chain", "/api/v1/portfolio", "/api/v1/connection",
+      "/api/v1/market", "/api/v1/instruments", "/api/v1/option-chain", "/api/v1/portfolio",
       "/api/v1/market-regime", "/api/v1/candles", "/api/v1/opportunities", "/api/v1/radar", "/api/v1/market-events",
       "/api/v1/onboarding", "/api/v1/trades", "/api/v1/trade-alerts", "/api/v1/watchlist", "/api/v1/auth/preferences",
     ],

@@ -376,6 +376,17 @@ export async function ensureLiveFeedStarted(accessToken: string): Promise<void> 
 }
 
 /**
+ * After an instrument sync: subscribe any newly tracked underlyings. The feed reads the tracked list once when it
+ * starts, so on a fresh database (empty list at that moment) nothing would stream until a restart.
+ */
+export async function subscribeTrackedInstruments(): Promise<number> {
+  if (!liveFeedStarted) return 0;
+  const tracked = await instrumentRepository.findTrackedUnderlyings();
+  ensureSubscribed(tracked.map((instrument) => instrument.instrumentKey), { pinned: true });
+  return tracked.length;
+}
+
+/**
  * NSE order books genuinely flicker empty on one side for sub-second
  * stretches (an order gets matched/cancelled a moment before the next
  * quote arrives) - a single tick catching that instant reports a literal

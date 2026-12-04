@@ -19,7 +19,7 @@ class SelectionUnavailableError extends AppError {
   }
 }
 
-/** Test hook. */
+/** Drop the cached universe - after an instrument sync (server.ts), and in tests. */
 export function resetUniverseCache(): void {
   universeCache = null;
 }

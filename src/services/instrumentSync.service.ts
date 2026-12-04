@@ -208,5 +208,45 @@ export async function syncInstruments(): Promise<InstrumentSyncResult> {
 
   // New/expired contracts: drop cached chain instrument lists.
   clearOptionChainCaches();
+  for (const listener of syncListeners) {
+    try {
+      await listener();
+    } catch (error) {
+      logger.warn({ error }, "Instrument sync listener failed");
+    }
+  }
   return { fetchedTotal: entries.length, matchedCount: rows.length };
+}
+
+/** Run after every successful sync (server.ts: resubscribe the live feed, drop the radar universe cache). */
+const syncListeners = new Set<() => void | Promise<void>>();
+export function onInstrumentsSynced(listener: () => void | Promise<void>): () => void {
+  syncListeners.add(listener);
+  return () => syncListeners.delete(listener);
+}
+
+let syncInFlight: Promise<InstrumentSyncResult> | null = null;
+
+/** One download at a time - a second caller waits for the sync already running. */
+export function runInstrumentSync(): Promise<InstrumentSyncResult> {
+  syncInFlight ??= syncInstruments().finally(() => {
+    syncInFlight = null;
+  });
+  return syncInFlight;
+}
+
+/**
+ * Sync when the instrument list is empty (a fresh database) or older than `maxAgeMs`. The master file is public -
+ * it needs no Upstox login - so this runs at startup and on an hourly check instead of only on a 24-hour timer
+ * (which a restart resets, so a dev server that restarts often would never sync). Freshness is read from the
+ * database, so restarts don't re-download an up-to-date list. Returns whether a sync ran.
+ */
+export async function ensureInstrumentsFresh(maxAgeMs: number, now = Date.now()): Promise<boolean> {
+  const latest = await prisma.instrument.aggregate({ where: { isActive: true }, _max: { updatedAt: true }, _count: { _all: true } });
+  const count = latest._count._all;
+  const updatedAt = latest._max.updatedAt?.getTime() ?? 0;
+  if (count > 0 && now - updatedAt < maxAgeMs) return false;
+  logger.info({ count, lastSyncedAt: latest._max.updatedAt ?? null }, count === 0 ? "Instrument list is empty - syncing now" : "Instrument list is stale - syncing now");
+  await runInstrumentSync();
+  return true;
 }

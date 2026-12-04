@@ -40,9 +40,9 @@ export class ForbiddenError extends AppError {
   }
 }
 
-/** The caller is logged in but has no usable Upstox connection of their own, so live market data is withheld from them. */
+/** Live market data is off: the central (admin) Upstox account is not connected or its token has expired. */
 export class BrokerNotConnectedError extends AppError {
-  constructor(message = "Connect your Upstox account to access live market data") {
+  constructor(message = "Live market data is unavailable right now. Please contact your admin.") {
     super(message, 403, "BROKER_NOT_CONNECTED");
   }
 }

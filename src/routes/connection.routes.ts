@@ -24,6 +24,21 @@ router.post(
 );
 
 router.use(authMiddleware);
+// Live market data comes from the central (admin) Upstox account - this says whether it is on, for any user.
+router.get("/live-status", connectionController.getLiveDataStatus);
+
+// Everything below sets up / manages an Upstox connection, which only admins
+// do now: the admin's connection is the central account every user's live
+// data runs on. Users have no Upstox setup of their own.
+router.use(adminMiddleware);
+
+// The central Upstox accounts (up to 3, failover 1 → 2 → 3) that feed live data to every user.
+router.get("/central", connectionController.listCentralAccounts);
+router.get("/central/:slot/login-url", connectionController.getCentralLoginUrl);
+router.delete("/central/:slot", connectionController.disconnectCentralAccount);
+router.put("/central/:slot/app", validate(upstoxAppSchema), connectionController.saveCentralApp);
+router.delete("/central/:slot/app", connectionController.removeCentralApp);
+
 router.get("/login-url", connectionController.getLoginUrl);
 router.get("/status", connectionController.getStatus);
 router.delete("/", connectionController.disconnect);
@@ -47,10 +62,6 @@ router.delete("/upstox/auto-login", connectionController.deleteAutoLogin);
 // Manual trigger for the 08:00/08:30/08:45/09:00 IST scheduled Access Token
 // Request job - admin-only, for on-demand verification against the real
 // Upstox sandbox (see connection.controller.ts's runTokenRequestScheduler).
-router.post(
-  "/upstox/run-token-request-scheduler",
-  adminMiddleware,
-  connectionController.runTokenRequestScheduler
-);
+router.post("/upstox/run-token-request-scheduler", connectionController.runTokenRequestScheduler);
 
 export default router;

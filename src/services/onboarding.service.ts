@@ -1,4 +1,4 @@
-import { BadRequestError, NotFoundError } from "../utils/errors.js";
+import { NotFoundError } from "../utils/errors.js";
 import * as onboardingRepository from "../repositories/onboarding.repository.js";
 import * as connectionRepository from "../repositories/connection.repository.js";
 import * as strategyConfigRepository from "../repositories/strategyConfig.repository.js";
@@ -6,6 +6,7 @@ import { strategyTypes } from "../models/auth.model.js";
 import { env } from "../config/env.js";
 import * as subscriptionRepository from "../repositories/subscription.repository.js";
 import { getAccess } from "./subscription/subscription.service.js";
+import { getCentralStatus } from "./liveAccess.service.js";
 
 const labels: Record<string, { title: string; description: string }> = {
   LONG_CALL: { title: "Long Call", description: "Bullish with limited downside" }, LONG_PUT: { title: "Long Put", description: "Bearish with limited downside" },
@@ -36,20 +37,20 @@ async function dto(userId: string) {
   let state = await onboardingRepository.findUserState(userId);
   if (!state) throw new NotFoundError("User not found");
   const planChosen = await hasPlan(userId);
-  // The plan step is done once a trial or plan is active (or isn't needed) - on to connecting Upstox.
-  if (state.onboardingStep === "SUBSCRIPTION" && planChosen) {
-    await onboardingRepository.updateUserState(userId, { onboardingStep: "UPSTOX_CONNECTION" });
-    state = await onboardingRepository.findUserState(userId);
-  }
-  const connection = await connectionRepository.findActiveByUserId(userId);
-  if (connection?.status === "CONNECTED" && state!.onboardingStep === "UPSTOX_CONNECTION") {
+  // Users have no Upstox step - live data comes from the central (admin) account. The plan step is done once a
+  // trial or plan is active (or isn't needed); a user still parked on the old UPSTOX_CONNECTION step moves on too.
+  if ((state.onboardingStep === "SUBSCRIPTION" && planChosen) || state.onboardingStep === "UPSTOX_CONNECTION") {
     await onboardingRepository.updateUserState(userId, { onboardingStep: "SETTINGS" });
     state = await onboardingRepository.findUserState(userId);
   }
+  const connection = await connectionRepository.findActiveByUserId(userId);
+  const centralLiveData = (await getCentralStatus()).connected;
   return {
     onboardingStatus: state!.onboardingStatus,
     onboardingStep: state!.onboardingStep,
     upstoxConnectionStatus: connection?.status ?? "NOT_CONNECTED",
+    /** The central Upstox account is connected, so this user gets live data without connecting their own. */
+    centralLiveData,
     settingsCompleted: state!.settingsCompleted,
     /** Subscriptions are enforced: the app needs a trial or a plan before the dashboard. */
     subscriptionRequired: env.subscriptions.enforce,
@@ -60,10 +61,12 @@ async function dto(userId: string) {
 
 export const getState = dto;
 export async function getStrategies() { const config = await strategyConfigRepository.getDefaultConfig(); const enabled = config?.enabledStrategies ?? [...strategyTypes]; return enabled.filter(value => value in labels).map(value => ({ value, ...labels[value]! })); }
-export async function start(userId: string) {
-  // First the plan (trial or paid) when subscriptions are enforced and none is active yet, then Upstox.
-  const onboardingStep = (await hasPlan(userId)) ? "UPSTOX_CONNECTION" : "SUBSCRIPTION";
-  await onboardingRepository.updateUserState(userId, { onboardingStatus: "IN_PROGRESS", onboardingStep });
+export async function start(userId: string, termsVersion?: string) {
+  // First the plan (trial or paid) when subscriptions are enforced and none is active yet, then preferences.
+  const onboardingStep = (await hasPlan(userId)) ? "SETTINGS" : "SUBSCRIPTION";
+  // The Terms of Use / Privacy Policy acceptance is recorded with the version (policy date) the user agreed to.
+  const terms = termsVersion ? { termsAcceptedAt: new Date(), termsVersion } : {};
+  await onboardingRepository.updateUserState(userId, { onboardingStatus: "IN_PROGRESS", onboardingStep, ...terms });
   return dto(userId);
 }
 export async function skip(userId: string) {
@@ -75,4 +78,4 @@ export async function skip(userId: string) {
   await onboardingRepository.updateUserState(userId, { onboardingStatus: "COMPLETED", onboardingStep: "COMPLETED" });
   return dto(userId);
 }
-export async function completeSettings(userId: string) { const connection = await connectionRepository.findActiveByUserId(userId); if (connection?.status !== "CONNECTED") throw new BadRequestError("Connect Upstox before completing onboarding"); await onboardingRepository.updateUserState(userId, { onboardingStatus: "COMPLETED", onboardingStep: "COMPLETED", settingsCompleted: true }); return dto(userId); }
+export async function completeSettings(userId: string) { await onboardingRepository.updateUserState(userId, { onboardingStatus: "COMPLETED", onboardingStep: "COMPLETED", settingsCompleted: true }); return dto(userId); }

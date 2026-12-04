@@ -11,6 +11,8 @@ import * as upstoxService from "./upstox.service.js";
 /** Reconnect backoff: 5s, 10s, 20s ... capped at 60s; reset once frames flow again. */
 const RECONNECT_BASE_MS = 5000;
 const RECONNECT_MAX_MS = 60_000;
+/** Failed reconnects in a row on one token before the "unhealthy" event (≈35s at the backoff above). */
+export const FAILOVER_AFTER_ATTEMPTS = 3;
 /**
  * A socket that stays "open" but stops delivering frames is dead (half-open
  * connection, or the feed silently stopped after a server-side problem).
@@ -124,6 +126,11 @@ function scheduleReconnect(): void {
 
   const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** reconnectAttempt);
   reconnectAttempt++;
+  // Still failing after a few tries on this token: let the app fail over to
+  // the next central account (centralAccounts.service.ts) - once per streak.
+  if (reconnectAttempt === FAILOVER_AFTER_ATTEMPTS) {
+    upstoxFeedEmitter.emit("unhealthy", accessToken);
+  }
   logger.warn({ delayMs: delay, attempt: reconnectAttempt }, "Upstox market feed reconnect scheduled");
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -215,6 +222,8 @@ function openSocket(feedUrl: string): void {
 }
 
 export async function connect(token: string): Promise<void> {
+  // A different token (failover to another account) starts its own failure streak.
+  if (token !== accessToken) reconnectAttempt = 0;
   accessToken = token;
   manuallyClosed = false;
 

@@ -2,6 +2,7 @@ import type { BrokerConnection, BrokerConnectionStatus, TokenRequestStatus } fro
 import { prisma } from "../config/database.js";
 import { logger } from "../utils/logger.js";
 import { DatabaseError } from "../utils/errors.js";
+import * as centralAccountRepository from "./centralAccount.repository.js";
 
 const DEFAULT_BROKER = "UPSTOX";
 
@@ -17,25 +18,51 @@ export async function findActiveByUserId(userId: string): Promise<BrokerConnecti
 }
 
 /**
- * The most recently (re)authorized active connection - used to resume the
- * shared live feed on server startup and to drive the periodic candle sync.
- * With several users' rows marked CONNECTED, an unordered `findFirst` can
- * just as easily return one whose token was refreshed weeks ago; since
- * Upstox tokens expire daily, that's frequently a dead token while a
- * genuinely fresh one sits unused. Ordered by `updatedAt` (bumped on every
- * re-auth via `upsert`) rather than `connectedAt` (fixed at first-ever
- * connection) so this always prefers the freshest token.
+ * A central Upstox account's token, in the shape the server jobs need. The
+ * central accounts live in their own table (centralAccount.repository.ts).
  */
-export async function findAnyConnected(): Promise<BrokerConnection | null> {
-  try {
-    return await prisma.brokerConnection.findFirst({
-      where: { status: "CONNECTED" },
-      orderBy: { updatedAt: "desc" },
-    });
-  } catch (error) {
-    logger.error({ error }, "Failed to find any connected broker connection");
-    throw new DatabaseError("Failed to fetch broker connection");
-  }
+export interface CentralConnection {
+  id: string;
+  slot: number;
+  accessToken: string;
+  status: BrokerConnectionStatus;
+  tokenExpiresAt: Date | null;
+  connectedAt: Date;
+}
+
+/**
+ * The token every server job and REST market-data call uses - the best
+ * working central account (lowest slot whose token hasn't expired). Users
+ * have no Upstox setup of their own, so a leftover user connection is never used.
+ */
+export async function findAnyConnected(): Promise<CentralConnection | null> {
+  return findCentralConnection();
+}
+
+/**
+ * The best central account: the lowest slot (1 → 2 → 3) that is CONNECTED
+ * and not past its token expiry. Null = none works, so live data is off.
+ * The live feed itself may be on a later slot while a failing one cools
+ * down - see centralAccounts.service.ts.
+ */
+export async function findCentralConnection(now: Date = new Date()): Promise<CentralConnection | null> {
+  const rows = await centralAccountRepository.findConnected();
+  const usable = rows.find((row) => row.accessToken && !(row.tokenExpiresAt && row.tokenExpiresAt <= now));
+  if (!usable) return null;
+  return {
+    id: usable.id,
+    slot: usable.slot,
+    accessToken: usable.accessToken as string,
+    status: usable.status,
+    tokenExpiresAt: usable.tokenExpiresAt,
+    connectedAt: usable.connectedAt ?? usable.updatedAt,
+  };
+}
+
+/** Most recently refreshed central account, usable or not - for "expired vs never connected" in the UI. */
+export async function findLatestCentralAccount(): Promise<{ status: BrokerConnectionStatus; tokenExpiresAt: Date | null } | null> {
+  const rows = await centralAccountRepository.findAll();
+  return rows.filter((row) => row.accessToken).sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0] ?? null;
 }
 
 export async function upsert(params: {

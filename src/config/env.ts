@@ -306,6 +306,8 @@ export const env = {
     minDataQuality: Number(optionalEnv("MIN_DATA_QUALITY", "0.6")),
     /** Below this data-quality score an opportunity can be WATCH at best, never READY. */
     readyDataQuality: Number(optionalEnv("READY_DATA_QUALITY", "0.85")),
+    /** Largest share of account capital one cash-equity (delivery) setup may use, % - Market Lab's book held 10 x 10%. */
+    equityMaxPositionPercent: Number(optionalEnv("EQUITY_MAX_POSITION_PERCENT", "10")),
     riskFreeRate: Number(optionalEnv("RISK_FREE_RATE", "0.065")),
     /** Extra slippage beyond crossing the bid/ask, as % of each leg's price. */
     slippagePercent: Number(optionalEnv("SLIPPAGE_PERCENT", "0.5")),
@@ -320,6 +322,28 @@ export const env = {
     sebiFeePercent: Number(optionalEnv("CHARGE_SEBI_FEE_PERCENT", "0.0001")),
     gstPercent: Number(optionalEnv("CHARGE_GST_PERCENT", "18")),
     brokeragePerOrder: Number(optionalEnv("CHARGE_BROKERAGE_PER_ORDER", "20")),
+    /**
+     * Cash-equity (stock) legs. A BUY leg is a delivery (CNC) position: STT on both sides, stamp duty on the buy and
+     * a depository (DP) charge on the sell - about 0.25-0.35% of the trade in all, far more than F&O. A SELL-first leg
+     * is an intraday short (squared off the same day): STT on the sell only, no DP charge. Keep current from the
+     * broker's rate card.
+     */
+    equityDelivery: {
+      sttPercent: Number(optionalEnv("CHARGE_EQ_DELIVERY_STT_PERCENT", "0.1")),
+      stampDutyBuyPercent: Number(optionalEnv("CHARGE_EQ_DELIVERY_STAMP_BUY_PERCENT", "0.015")),
+      exchangeTxnPercent: Number(optionalEnv("CHARGE_EQ_EXCHANGE_TXN_PERCENT", "0.00297")),
+      brokeragePerOrder: Number(optionalEnv("CHARGE_EQ_DELIVERY_BROKERAGE_PER_ORDER", "20")),
+      /** Brokerage is the lower of the flat fee and this % of the order value. */
+      brokerageMaxPercent: Number(optionalEnv("CHARGE_EQ_DELIVERY_BROKERAGE_MAX_PERCENT", "2.5")),
+      dpChargePerSell: Number(optionalEnv("CHARGE_EQ_DP_PER_SELL", "18.5")),
+    },
+    equityIntraday: {
+      sttSellPercent: Number(optionalEnv("CHARGE_EQ_INTRADAY_STT_SELL_PERCENT", "0.025")),
+      stampDutyBuyPercent: Number(optionalEnv("CHARGE_EQ_INTRADAY_STAMP_BUY_PERCENT", "0.003")),
+      exchangeTxnPercent: Number(optionalEnv("CHARGE_EQ_EXCHANGE_TXN_PERCENT", "0.00297")),
+      brokeragePerOrder: Number(optionalEnv("CHARGE_EQ_INTRADAY_BROKERAGE_PER_ORDER", "20")),
+      brokerageMaxPercent: Number(optionalEnv("CHARGE_EQ_INTRADAY_BROKERAGE_MAX_PERCENT", "0.05")),
+    },
   },
 
   // News / announcements (audit §26). RSS or Atom URLs, comma separated;

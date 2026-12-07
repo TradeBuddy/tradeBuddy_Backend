@@ -11,6 +11,7 @@ import { listContracts } from "../services/futuresContracts.service.js";
 import { getMarketData } from "../services/futuresMarketData.service.js";
 import { getRadar } from "../services/futuresRadar.service.js";
 import { evidenceSummary, refreshEvidence, strategyCatalogue } from "../services/futuresEvidence.service.js";
+import { listLifecycles, promoteStrategy } from "../services/futuresLifecycle.service.js";
 import { logger } from "../../../utils/logger.js";
 import { getRollover } from "../services/futuresRollover.service.js";
 import { getPredictions } from "../services/futuresPrediction.service.js";
@@ -117,11 +118,23 @@ router.get("/strategies", featureGate("FUTURES_RADAR_ENABLED"), handle(async (_r
 // Which profile + strategy + side the radar may recommend (the backtest evidence gate). Before /radar/:symbol.
 router.get("/evidence", featureGate("FUTURES_RADAR_ENABLED"), handle(async (_req, res) => sendSuccess(res, await evidenceSummary(), "Futures backtest evidence")));
 let refreshing = false;
-router.post("/evidence/refresh", featureGate("FUTURES_BACKTEST_ENABLED"), handle(async (_req, res) => {
+router.post("/evidence/refresh", requireAdmin, featureGate("FUTURES_BACKTEST_ENABLED"), handle(async (_req, res) => {
   if (refreshing) throw new AppError("A backtest refresh is already running", 409, "CONFLICT");
   refreshing = true;
   void refreshEvidence().catch((error) => logger.error({ error }, "Futures evidence refresh failed")).finally(() => { refreshing = false; });
   sendSuccess(res, { started: true }, "Backtests rerunning for every radar profile", 202);
+}));
+// Strategy lifecycle (admin): RESEARCH -> BACKTESTING -> HISTORICAL_PASSED -> PAPER_TESTING -> VALIDATED -> ACTIVE.
+router.get("/lifecycle", requireAdmin, featureGate("FUTURES_RADAR_ENABLED"), handle(async (_req, res) => sendSuccess(res, await listLifecycles(), "Futures strategy lifecycle")));
+const promoteSchema = z.object({
+  profile: z.enum(["INTRADAY", "SWING", "POSITIONAL"]),
+  strategyId: z.string().trim().regex(/^FUT-\d{2}$/),
+  side: z.enum(["BUY", "SELL"]),
+  toState: z.enum(["ACTIVE", "SUSPENDED"]),
+  reason: z.string().trim().min(3).max(500),
+});
+router.post("/lifecycle/promote", requireAdmin, featureGate("FUTURES_RADAR_ENABLED"), validate(promoteSchema), handle(async (req, res) => {
+  sendSuccess(res, await promoteStrategy(uid(req), req.body), req.body.toState === "ACTIVE" ? "Strategy approved (ACTIVE)" : "Strategy suspended");
 }));
 router.get("/radar/:symbol", featureGate("FUTURES_RADAR_ENABLED"), requireLiveAccess, handle(async (req, res) => {
   const userId = (req as AuthenticatedRequest).user!.userId;
@@ -266,7 +279,7 @@ router.post("/backtests", backtestGate, validate(backtestSchema), handle(async (
 router.get("/backtests", backtestGate, handle(async (_req, res) => sendSuccess(res, await backtests.listBacktests(), "Futures backtests")));
 // Price history behind the backtests - declared before /backtests/:id so "history" isn't read as a run id.
 router.get("/backtests/history", backtestGate, handle(async (_req, res) => sendSuccess(res, await history.historyCoverage(), "Futures backtest history")));
-router.post("/backtests/history", backtestGate, validate(historySchema), handle(async (req, res) => {
+router.post("/backtests/history", requireAdmin, backtestGate, validate(historySchema), handle(async (req, res) => {
   sendSuccess(res, await history.startHistoryLoad(uid(req), req.body.years, req.body.source), req.body.source === "FUTURES" ? "Loading futures-contract history" : "Loading price history", 202);
 }));
 router.get("/backtests/:id", backtestGate, handle(async (req, res) => sendSuccess(res, await backtests.getBacktest(String(req.params.id)), "Futures backtest")));

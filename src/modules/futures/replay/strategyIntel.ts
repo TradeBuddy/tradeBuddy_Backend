@@ -3,7 +3,7 @@ import type { RadarConfig } from "../configurations/radar.config.js";
 import type { Profile } from "../strategies/types.js";
 import {
   adxRange, COHORT_DIMENSIONS, cohortsOf, cohortRow, excursionOf, exitAnalysisOf, failureAnalysis, holdingRange, metricsOf, reliabilityBreakdown, rrRange, rsiRange, rvolRange, scoreRange,
-  stopAtrRange, UNAVAILABLE_DIMENSIONS, validationStateOf, type EvalTrade, type StrategyMetrics, type ValidationRequirements,
+  stopAtrRange, UNAVAILABLE_DIMENSIONS, validationStateOf, type DegradationResult, type EvalTrade, type StrategyMetrics, type ValidationRequirements,
 } from "../calculations/strategyValidation.js";
 import type { Recommendation, SimulatedTrade } from "./simulate.js";
 import type { ValidationRules } from "./analysis.js";
@@ -143,6 +143,8 @@ export interface IntelRecord {
 export function intelFor(agg: StrategyAgg, side: "BUY" | "SELL", ctx: {
   period: { from: number; to: number }; rules: ValidationRules; req: ValidationRequirements; reliability: RadarConfig["reliability"];
   enabled: boolean; paper: StrategyMetrics | null; overall: EvalTrade[]; audit: AuditRow[]; instruments: number;
+  /** Rolling forward-trade health (degradationOf); undefined = not monitored. */
+  degradation?: DegradationResult | null;
 }): IntelRecord {
   const own = agg.tagged.filter((x) => x.trade.side === side);
   const trades = own.map((x) => toEvalTrade(x, agg.profile));
@@ -161,7 +163,7 @@ export function intelFor(agg: StrategyAgg, side: "BUY" | "SELL", ctx: {
   });
   const traded = windows.filter((w) => w.trades > 0);
   const profitableWindowsPct = traded.length ? (100 * traded.filter((w) => w.netPnl > 0).length) / traded.length : null;
-  const decision = validationStateOf({ all, outOfSample: oos, profitableWindowsPct, coveragePct, paper: ctx.paper, rules: ctx.req, enabled: ctx.enabled });
+  const decision = validationStateOf({ all, outOfSample: oos, profitableWindowsPct, coveragePct, paper: ctx.paper, rules: ctx.req, enabled: ctx.enabled, degradation: ctx.degradation ?? null });
   const cohortLabel = `${agg.strategyId} v${agg.strategyVersion} · ${agg.profile} · ${side} · ${ctx.instruments} instruments`;
   const periodLabel = `${new Date(ctx.period.from).toISOString().slice(0, 10)} → ${new Date(ctx.period.to).toISOString().slice(0, 10)}`;
   const reliability = reliabilityBreakdown({

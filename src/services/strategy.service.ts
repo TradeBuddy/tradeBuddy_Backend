@@ -34,7 +34,7 @@ import { keyForUnderlyingSymbol, setKnownLevels } from "./instrumentRegistry.js"
 import { getActiveNews, getRecentNews } from "./news.service.js";
 import { isCandidate, liveDirectionTracker } from "./directionTracker.service.js";
 import { assessSignals, opportunityQuality, radarDecision, type RejectionCategory, type SignalAssessmentDto } from "./signalAssessment.service.js";
-import { computePayoff, computeStressTest, type StressTestDto } from "./payoff.service.js";
+import { computePayoff, computeStressTest, estimateTransactionCost, type StressTestDto } from "./payoff.service.js";
 import type { OptionChainRowDto } from "../models/optionChain.model.js";
 import {
   BEAR_STATES,
@@ -48,6 +48,7 @@ import {
   rememberMarketState,
   type MarketStateDto,
   type RegimeState,
+  type TrendComponents,
 } from "./marketState.service.js";
 import { buildExitPlan, confidenceLevels, evaluateStrategyGates, parityCheck, perTradeLossLimit, type EventMoveDto } from "./strategyGates.js";
 import { categoryForCode, otherRejectionsNote, type ReasonCode, type RecommendationState } from "./reasonCodes.js";
@@ -56,6 +57,7 @@ import { checkFuturesAgainstSpot } from "./futuresCheck.service.js";
 import { evaluateRiskBudget } from "./riskBudget.js";
 import * as marketService from "./market.service.js";
 import { evaluateEquitySetup } from "./equitySetup.js";
+import { marketAbove200, relativeStrength, trendTemplate } from "./swingRules.js";
 import { assignSetupRoles, entryTriggerFor, opportunityRadarStatus, overallStatusWithEquity, positionSizingFor, radarStatusFor, restrictionFor } from "./radarOutput.js";
 import { chooseStructure, compareOpportunities, computeExpectedEdge, rankOpportunities, structureKeyFor, type EdgeHorizon, type ExpectedEdgeDto, type Incumbents } from "./opportunityRanking.js";
 import { isSchemaCurrent } from "./schemaState.js";
@@ -95,6 +97,16 @@ async function benchmarkTrendState(underlyingSymbol: string): Promise<RegimeStat
   if (INDEX_UNDERLYINGS.has(underlyingSymbol.toUpperCase())) return null;
   try {
     return directionalState(await technicalContextService.getDailyTrend(BENCHMARK_INDEX));
+  } catch {
+    return null;
+  }
+}
+
+/** Nifty's daily trend components for the swing rules - null for an index, or when it can't be read. */
+async function niftyDailyTrend(isIndex: boolean): Promise<TrendComponents | null> {
+  if (isIndex) return null;
+  try {
+    return await technicalContextService.getDailyTrend(BENCHMARK_INDEX);
   } catch {
     return null;
   }
@@ -1181,6 +1193,8 @@ export async function findOpportunity(
       // Radar spec §4: no option structure passed - a stock may still be expressed in cash, with its own stop and sizing.
       const spotTick = underlyingKey ? marketService.getCurrentTick(underlyingKey) : undefined;
       const capital = user?.accountCapital ?? null;
+      // Swing rules (swingRules.ts): Nifty's 200-day filter and 3-month relative strength come from its daily trend.
+      const benchmark = await niftyDailyTrend(isIndexUnderlying);
       const equitySetup = evaluateEquitySetup({
         symbol: underlyingSymbol,
         isIndex: isIndexUnderlying,
@@ -1198,6 +1212,13 @@ export async function findOpportunity(
         minRiskReward: config.minRiskRewardRatio ?? 1.5,
         riskBudget: capital ? Math.min(lossLimit, (capital * (user?.maxRiskPerTradePercent ?? 1)) / 100) : lossLimit,
         accountCapital: capital,
+        trendTemplate: trendTemplate(technicalContext.trend),
+        marketAbove200: marketAbove200(benchmark),
+        relativeStrength: relativeStrength(technicalContext.trend, benchmark),
+        gapAndGo: technicalContext.trend?.gapAndGo ?? null,
+        maxPositionPercent: env.market.equityMaxPositionPercent,
+        chargesFor: (entry, shares) =>
+          estimateTransactionCost([{ action: "BUY", optionType: "EQ", strike: 0, expiry: "", instrumentKey: underlyingKey ?? "", symbol: underlyingSymbol, ltp: entry, bid: null, ask: null, volume: null, oi: null, lotSize: 1, entryPrice: entry }], shares),
       });
       response.equitySetup = equitySetup;
       response.radarStatus = overallStatusWithEquity(response.radarStatus, equitySetup);

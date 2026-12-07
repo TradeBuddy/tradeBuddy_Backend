@@ -91,7 +91,7 @@ export interface ScanInput {
   eventAt: (t: number, underlying: string) => { available: boolean; blockingEvent: string | null };
   window?: { from: number; to: number };
   /** Strategy sets to evaluate on every bar; default = the radar's enabled strategies as one set. */
-  sets?: Array<{ key: string; enabled: string[]; keep?: (s: ReplayScan) => boolean }>;
+  sets?: Array<{ key: string; enabled: string[]; keep?: (s: ReplayScan) => boolean; /** Research only: radar settings this set changes (e.g. a filter switched off for a comparison study). */ override?: Partial<RadarConfig> }>;
   /** The market-trend benchmark's daily bars (radar `marketTrendFilter`); absent = the check is skipped, as before. */
   marketDaily?: Bar[];
   /** Context filters: high / medium-impact events (sorted) and India VIX daily bars; absent = checks skipped. */
@@ -114,7 +114,7 @@ export function scanSymbolSets(input: ScanInput): Record<string, ReplayScan[]> {
   const mode: ReplayMode = "PRODUCTION";
   const sets = input.sets ?? [{ key: "COMBINED", enabled: radar.enabledStrategies }];
   const out: Record<string, ReplayScan[]> = Object.fromEntries(sets.map((x) => [x.key, []]));
-  const cfgs = sets.map((x) => ({ ...x, cfg: { ...radar, enabledStrategies: x.enabled as RadarConfig["enabledStrategies"] } }));
+  const cfgs = sets.map((x) => ({ ...x, cfg: { ...radar, ...(x.override ?? {}), enabledStrategies: x.enabled as RadarConfig["enabledStrategies"] } }));
   const tf = PROFILE_TIMEFRAMES[profile];
   const closes = (arr: Bar[], frame: Timeframe) => arr.map((b) => barCloseTime(b.time, frame));
   const entryClose = closes(bars.entry, tf.entry);

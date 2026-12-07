@@ -22,6 +22,31 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Rate-limit handling for history requests: retries per chunk, and the longest single wait honoured. */
+export const RATE_LIMIT_RETRIES = 4;
+const MAX_RATE_LIMIT_WAIT_MS = 10 * 60_000;
+const DEFAULT_RATE_LIMIT_WAIT_MS = 30_000;
+
+/**
+ * One history request, retried on a 429 (Upstox / Cloudflare rate limit) after the server's Retry-After - or an
+ * exponential 30s, 60s, 120s... when none is sent - so a throttled backfill slows down instead of silently dropping the
+ * chunk. Any other error is thrown at once. `wait` is injectable for tests.
+ */
+export async function fetchWithRateLimit<T>(request: () => Promise<T>, wait: (ms: number) => Promise<void> = sleep, retries = RATE_LIMIT_RETRIES): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request();
+    } catch (error) {
+      // Duck-typed (UpstoxHistoryError's status / retryAfterMs) so a mocked client module can't break the check.
+      const { status, retryAfterMs } = (error ?? {}) as { status?: unknown; retryAfterMs?: unknown };
+      if (status !== 429 || attempt >= retries) throw error;
+      const ms = Math.min(typeof retryAfterMs === "number" ? retryAfterMs : DEFAULT_RATE_LIMIT_WAIT_MS * 2 ** attempt, MAX_RATE_LIMIT_WAIT_MS);
+      logger.warn({ attempt: attempt + 1, waitSeconds: Math.round(ms / 1000) }, "Upstox rate limit - waiting before retrying the history request");
+      await wait(ms);
+    }
+  }
+}
+
 export function toDateOnly(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
@@ -71,7 +96,7 @@ export async function syncHistoricalCandles(
   instrumentKey: string,
   interval: string,
   accessToken: string,
-  options?: { maxLookbackDays?: number; fromDate?: Date }
+  options?: { maxLookbackDays?: number; fromDate?: Date; /** End of a ranged fetch (inclusive day); default today. */ toDate?: Date }
 ): Promise<CandleSyncResult> {
   if (!isCandleInterval(interval)) {
     throw new BadRequestError(`Unsupported candle interval: ${interval}`);
@@ -110,7 +135,8 @@ export async function syncHistoricalCandles(
         return cappedStart > fullHistoryStart ? cappedStart : fullHistoryStart;
       })();
 
-  const chunks = buildDateChunks(rangeStart, today, config.chunkDays);
+  const rangeEnd = options?.toDate && options.toDate < today ? options.toDate : today;
+  const chunks = buildDateChunks(rangeStart, rangeEnd, config.chunkDays);
 
   let chunksFetched = 0;
   let chunksFailed = 0;
@@ -130,13 +156,8 @@ export async function syncHistoricalCandles(
 
   for (const chunk of chunks) {
     try {
-      const response = await upstoxClient.getHistoricalCandles(
-        instrument.instrumentKey,
-        config.unit,
-        config.value,
-        chunk.to,
-        chunk.from,
-        accessToken
+      const response = await fetchWithRateLimit(() =>
+        upstoxClient.getHistoricalCandles(instrument.instrumentKey, config.unit, config.value, chunk.to, chunk.from, accessToken)
       );
 
       const candles = (response.data?.candles ?? []).map(mapCandleTuple);
@@ -163,7 +184,8 @@ export async function syncHistoricalCandles(
     }
   }
 
-  if (config.supportsIntraday) {
+  // Today's still-forming candles only when the range reaches today (a backfill of an older gap doesn't need them).
+  if (config.supportsIntraday && rangeEnd === today) {
     try {
       const intraday = await upstoxClient.getIntradayCandles(
         instrument.instrumentKey,

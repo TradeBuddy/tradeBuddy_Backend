@@ -109,7 +109,7 @@ async function latestOptionRowsFromDb(dayKey: string): Promise<ArchiveRow[]> {
   const rows = await prisma.$queryRaw<Array<Record<string, unknown>>>`
     SELECT DISTINCT ON (m."instrumentId") m."instrumentId", m."capturedAt", m."ltp", m."bid", m."ask", m."iv", m."oi", m."volume", m."underlyingPrice"
     FROM "MarketSnapshot" m JOIN "Instrument" i ON i."id" = m."instrumentId"
-    WHERE i."instrumentType" = 'OPTION' AND m."capturedAt" >= ${dayStart(dayKey)} AND m."capturedAt" <= ${closeOf(dayKey)} AND m."bid" > 0 AND m."ask" >= m."bid"
+    WHERE i."instrumentType" = 'OPTION' AND m."capturedAt" >= (${dayStart(dayKey)}::timestamptz AT TIME ZONE 'UTC') AND m."capturedAt" <= (${closeOf(dayKey)}::timestamptz AT TIME ZONE 'UTC') AND m."bid" > 0 AND m."ask" >= m."bid"
     ORDER BY m."instrumentId", m."capturedAt" DESC`;
   return rows.map((r) => {
     const at = (r.capturedAt as Date).toISOString();

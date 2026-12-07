@@ -152,6 +152,17 @@ export async function findSymbolsWithDailyCandles(): Promise<Array<{ symbol: str
 }
 
 /** How many candles of one instrument/interval fall in [from, to] - what the radar can actually read. */
+/** First and last stored candle of one instrument + interval (nulls when none). */
+export async function storedRange(instrumentId: string, interval: string): Promise<{ first: Date | null; last: Date | null; count: number }> {
+  try {
+    const agg = await prisma.candle.aggregate({ where: { instrumentId, interval }, _min: { timestamp: true }, _max: { timestamp: true }, _count: { _all: true } });
+    return { first: agg._min.timestamp ?? null, last: agg._max.timestamp ?? null, count: agg._count._all };
+  } catch (error) {
+    logger.error({ error, instrumentId, interval }, "Failed to read stored candle range");
+    throw new DatabaseError("Failed to read stored candle range");
+  }
+}
+
 export async function countInRange(instrumentId: string, interval: string, from: Date, to: Date): Promise<number> {
   try {
     return await prisma.candle.count({ where: { instrumentId, interval, timestamp: { gte: from, lte: to } } });

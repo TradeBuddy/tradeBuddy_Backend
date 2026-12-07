@@ -12,7 +12,7 @@ import { PROFILE_TIMEFRAMES, type Profile } from "../strategies/types.js";
 import type { Bar } from "../types/futures.types.js";
 import { listContracts } from "../services/futuresContracts.service.js";
 import { getPredictions } from "../services/futuresPrediction.service.js";
-import { scanSymbolSets, type ReplayMode, type ReplayScan } from "./scanner.js";
+import { scanSymbolSets, type ReplayMode, type ReplayScan, type ScanInput } from "./scanner.js";
 import type { CalendarEvent } from "../calculations/contextFilters.js";
 import { ALL_STRATEGIES } from "../strategies/catalog.js";
 import { judgeReplayVerdict, type ReplayVerdictRecord } from "../services/futuresEvidence.service.js";
@@ -20,8 +20,9 @@ import { seriesContext, simulate, statusEpisodes, toRecommendations, type Recomm
 import { confidenceBucket, DEFAULT_RULES, explainTrade, groupBy, istDate, istMonth, istQuarter, istTime, sessionBucket, simulatePortfolio, summarize, validate, type Summary, type ValidationRules } from "./analysis.js";
 import { toCsv, toXlsx, type Cell, type Table } from "./export.js";
 import { sectorOf } from "../../../services/sector.service.js";
+import { compareFilters, dailyContext, FILTER_STUDY_MIN_TRADES, sectorDirection, type DailyContext, type FilterComparisonRow, type StudyTrade } from "./filterComparison.js";
 import { auditTrades, EVALUATION_VERSION, experimentOf, intelFor, toEvalTrade, type IntelRecord, type TaggedTrade } from "./strategyIntel.js";
-import { metricsOf, type EvalTrade, type StrategyMetrics, type ValidationRequirements } from "../calculations/strategyValidation.js";
+import { degradationOf, metricsOf, type EvalTrade, type StrategyMetrics, type ValidationRequirements } from "../calculations/strategyValidation.js";
 import { flatten } from "../services/futuresSignal.service.js";
 
 /**
@@ -75,6 +76,8 @@ interface ProfileRun {
   episodeMovePct: Map<string, number | null>;
   /** Every strategy evaluated on its own (spec: independently backtestable). */
   perStrategy: Map<string, { recommendations: Recommendation[]; duplicates: number; trades: SimulatedTrade[]; watch: number; avoid: number; notExecuted: number; tagged: TaggedTrade[]; issued: Record<string, number>; dataUnavailable: Record<string, number> }>;
+  /** Direction-filter study (filterComparison.ts): production setups READY with the market-trend filter off, simulated on the original plan. */
+  filterStudy: StudyTrade[];
 }
 
 function scenariosFor(profile: Profile): Scenario[] {
@@ -193,17 +196,22 @@ async function replayProfile(profile: Profile, radar: RadarConfig, configVersion
     conflictingScans: 0, reasonCodeCounts: new Map(),
     recommendations: [], duplicates: 0, executions: new Map(), hypothetical: new Map(), subsequentMovePct: new Map(),
     scenarioTrades: new Map(), scenarioUnfilled: new Map(), period: { from: Infinity, to: 0 }, symbols: [], dayInfo: new Map(), stopAtr: new Map(),
-    episodes: [], episodeOutcome: new Map(), episodeMovePct: new Map(), perStrategy: new Map(),
+    episodes: [], episodeOutcome: new Map(), episodeMovePct: new Map(), perStrategy: new Map(), filterStudy: [],
   };
   const strategies = ALL_STRATEGIES.filter((x) => x.profiles.includes(profile));
   for (const st of strategies) run.perStrategy.set(st.id, { recommendations: [], duplicates: 0, trades: [], watch: 0, avoid: 0, notExecuted: 0, tagged: [], issued: {}, dataUnavailable: {} });
   const keepCandidates = (x: ReplayScan) => x.classStatus === "READY" || x.classStatus === "WATCH" || x.classStatus === "AVOID";
-  const sets = [{ key: "COMBINED", enabled: radar.enabledStrategies as string[] }, ...strategies.map((st) => ({ key: st.id, enabled: [st.id], keep: keepCandidates }))];
+  const sets: NonNullable<ScanInput["sets"]> = [{ key: "COMBINED", enabled: radar.enabledStrategies as string[] }, ...strategies.map((st) => ({ key: st.id, enabled: [st.id], keep: keepCandidates }))];
   const scenarios = scenariosFor(profile);
   for (const s of scenarios) { run.scenarioTrades.set(s.id, []); run.scenarioUnfilled.set(s.id, 0); }
   const eventDays = new Set(events.map((e) => istDate(new Date(e.startDate).getTime())));
   const marketDaily = await benchmarkDaily(radar, now);
   const { calendar, vixDaily } = await contextInputs(now);
+  // Direction-filter study: the production set again with the market-trend filter off (only READY scans kept).
+  const study = marketDaily && radar.marketTrendFilter.enabled;
+  if (study) sets.push({ key: STUDY_SET, enabled: radar.enabledStrategies as string[], keep: (x: ReplayScan) => x.classStatus === "READY", override: { marketTrendFilter: { ...radar.marketTrendFilter, enabled: false } } });
+  const dailyCtx = new Map<string, DailyContext>();
+  const studyRaw: Array<{ trade: SimulatedTrade; t: number; symbol: string; strategyId: string }> = [];
   for (const c of contracts) {
     const id = ids.get(c.spotInstrumentKey!);
     if (!id) continue;
@@ -263,6 +271,13 @@ async function replayProfile(profile: Profile, radar: RadarConfig, configVersion
         run.subsequentMovePct.set(rec.id, later ? Math.round(((side === "BUY" ? 1 : -1) * (later.close - mid) / mid) * 10_000) / 100 : null);
       }
     }
+    if (study) {
+      dailyCtx.set(c.underlying, dailyContext(bars.daily, c.underlying));
+      for (const rec of toRecommendations(bySet[STUDY_SET] ?? []).recommendations) {
+        const ex = simulate(rec, ctx, c.lotSize, profile, scenarios[0], cfgFor(rec.scan.signal));
+        if (ex.trade && rec.scan.strategyId) studyRaw.push({ trade: ex.trade, t: rec.scan.t, symbol: c.underlying, strategyId: rec.scan.strategyId });
+      }
+    }
     // Yield between symbols so live API requests and websockets don't stall.
     await new Promise<void>((resolve) => setImmediate(resolve));
     // WATCH / AVOID / EMERGING: hypothetical market fills on the candidate plan - labelled, never in actual returns.
@@ -314,7 +329,45 @@ async function replayProfile(profile: Profile, radar: RadarConfig, configVersion
     }
   }
   if (!Number.isFinite(run.period.from)) run.period = { from: now, to: now };
+  if (study) run.filterStudy = studyTrades(studyRaw, dailyCtx, dailyContext(marketDaily, radar.marketTrendFilter.benchmark), radar, profile);
   return run;
+}
+
+const STUDY_SET = "NO_MARKET_FILTER";
+
+/** Point-in-time filter context (as of the scan) for every study trade. */
+function studyTrades(raw: Array<{ trade: SimulatedTrade; t: number; symbol: string; strategyId: string }>, daily: Map<string, DailyContext>, market: DailyContext, radar: RadarConfig, profile: Profile): StudyTrade[] {
+  const sectorMembers = new Map<string, string[]>();
+  for (const sym of daily.keys()) {
+    const sec = sectorOf(sym);
+    if (sec) sectorMembers.set(sec, [...(sectorMembers.get(sec) ?? []), sym]);
+  }
+  return raw.map(({ trade, t, symbol, strategyId }) => {
+    const own = daily.get(symbol);
+    const sec = sectorOf(symbol);
+    const others = sec ? (sectorMembers.get(sec) ?? []).filter((x) => x !== symbol).map((x) => daily.get(x)!) : [];
+    const r = own?.returnAt(t) ?? null, m = market.returnAt(t);
+    const family = ALL_STRATEGIES.find((x) => x.id === strategyId)?.family;
+    const risk = Math.abs(trade.entryPrice - trade.stop) * trade.lotSize * trade.lots;
+    return {
+      profile, side: trade.side, symbol, strategyId, entryTime: trade.entryTime, netPnl: trade.netPnl, charges: trade.charges, netR: risk > 0 ? trade.netPnl / risk : 0,
+      ctx: {
+        market: market.trendAt(t), instrument: own?.trendAt(t) ?? null, sector: sec ? sectorDirection(others, t) : null,
+        relativeStrength: r === null || m === null ? null : Math.round((r - m) * 100) / 100,
+        exempt: !!family && (radar.marketTrendFilter.exemptFamilies ?? []).includes(family),
+      },
+    };
+  });
+}
+
+/** Direction-filter comparison table (audit Phase 6). */
+export function filterComparisonTable(rows: FilterComparisonRow[]): Table {
+  const seg = (r: FilterComparisonRow, k: "TRAIN" | "VALIDATION" | "TEST" | "ALL") => [r.segments[k].trades, r.segments[k].netPnl, r.segments[k].profitFactor, r.segments[k].expectancyR] as Cell[];
+  return {
+    name: "R Direction filter comparison",
+    columns: ["Profile", "Side", "Filter", "All trades", "All net P&L", "All PF", "All exp. R", "Train trades", "Train net", "Train PF", "Train exp. R", "Validation trades", "Validation net", "Validation PF", "Validation exp. R", "Test trades", "Test net", "Test PF", "Test exp. R", "Blocked trades", "Blocked net P&L", "Unknown context (passed)", "Decision", "Reason"],
+    rows: rows.map((r) => [r.profile, r.side, r.label, ...seg(r, "ALL"), ...seg(r, "TRAIN"), ...seg(r, "VALIDATION"), ...seg(r, "TEST"), r.blocked.trades, r.blocked.netPnl, r.unknownContext, r.decision, r.reason]),
+  };
 }
 
 // --- tables -------------------------------------------------------------------------------------------------------------
@@ -635,9 +688,18 @@ export async function reconcileAbandonedRuns(now = Date.now(), olderThanHours = 
 }
 
 /** Forward (live, hypothetical) evaluated signals per `${profile}:${strategyId}:${side}` - the paper-trading evidence. */
-export async function forwardEvidence(): Promise<Map<string, EvalTrade[]>> {
+/**
+ * Forward (paper + published) trades per `${profile}:${strategyId}:${side}`, of the strategy's CURRENT version only - a
+ * new version starts its forward record from zero. Tracks: radar.validation.paperEvidenceTracks (SIGNAL + RESEARCH by
+ * default; RESEARCH rows are the automatic paper trades of strategies that passed history). Every row was issued live
+ * at its own timestamp by issueSignals - nothing here is created after the fact.
+ */
+export async function forwardEvidence(tracks: string[] = ["SIGNAL", "RESEARCH"]): Promise<Map<string, EvalTrade[]>> {
   const out = new Map<string, EvalTrade[]>();
-  const rows = (await prisma.futuresPrediction.findMany({ where: { track: "SIGNAL" }, include: { evaluation: true } })).map(flatten);
+  const versions = new Map(ALL_STRATEGIES.map((s) => [s.id, s.version]));
+  const rows = (await prisma.futuresPrediction.findMany({ where: { track: { in: tracks } }, include: { evaluation: true } }))
+    .filter((row) => row.strategyVersion === (versions.get(row.strategyId) ?? row.strategyVersion))
+    .map(flatten);
   for (const r of rows) {
     if (!r.isFinal || r.lifecycle !== "EVALUATED" || r.netPnl === null || !r.entryAt || !r.exitAt) continue;
     const k = `${r.profile}:${r.strategyId}:${r.direction}`;
@@ -663,8 +725,10 @@ export function strategyIntelligence(runs: ProfileRun[], radar: RadarConfig, bt:
     for (const side of st.sides) {
       const fwd = forward.get(`${run.profile}:${sid}:${side}`) ?? [];
       const paper: StrategyMetrics | null = fwd.length ? metricsOf(fwd) : null;
+      // Degradation monitor (§29): a rolling window of recent forward trades overrides VALIDATED when it turns bad.
+      const degradation = degradationOf(fwd, radar.degradation);
       records.push(intelFor({ profile: run.profile, strategyId: sid, strategyVersion: st.version, sides: st.sides, issued: agg.issued, dataUnavailable: agg.dataUnavailable, tagged: agg.tagged }, side, {
-        period: run.period, rules, req, reliability: radar.reliability, enabled: radar.enabledStrategies.includes(sid as never), paper, overall: overallByStrategy.get(sid) ?? [], audit, instruments: run.symbols.length,
+        period: run.period, rules, req, reliability: radar.reliability, enabled: radar.enabledStrategies.includes(sid as never), paper, degradation, overall: overallByStrategy.get(sid) ?? [], audit, instruments: run.symbols.length,
       }));
     }
   }
@@ -741,8 +805,9 @@ export async function runReplay(opts: ReplayOptions = {}) {
     await scansClosed;
     const live = await getPredictions({ limit: 500 }).catch(() => null);
     const built = buildTables(runs, rules, audit, live);
-    const intel = strategyIntelligence(runs, radarActive.payload, bt, rules, await forwardEvidence().catch(() => new Map()));
-    const tables = [classificationTable(runs), ...built.tables, ...intelligenceTables(intel.records, intel.experiments)];
+    const intel = strategyIntelligence(runs, radarActive.payload, bt, rules, await forwardEvidence(radarActive.payload.validation.paperEvidenceTracks).catch(() => new Map()));
+    const filterRows = compareFilters(runs.flatMap((r) => r.filterStudy), { minTrades: FILTER_STUDY_MIN_TRADES });
+    const tables = [classificationTable(runs), ...built.tables, ...intelligenceTables(intel.records, intel.experiments), ...(filterRows.length ? [filterComparisonTable(filterRows)] : [])];
     const { verdicts } = built;
 
     // Files: every table as CSV, one workbook, the full scan log, a JSON summary.
@@ -756,6 +821,8 @@ export async function runReplay(opts: ReplayOptions = {}) {
         status: v.status, reasons: v.reasons, trades: v.all.trades, netPnl: v.all.netPnl, profitFactor: v.all.profitFactor, winRate: v.all.winRate, expectancyR: v.all.expectancyR,
         reliabilityScore: v.reliability, outOfSample: { trades: v.outOfSample.trades, netPnl: v.outOfSample.netPnl }, profitableWindowsPct: v.profitableWindowsPct,
       }])),
+      // Research only - never changes the live filter (an administrator decides on an IMPROVES_OUT_OF_SAMPLE row).
+      filterComparison: filterRows.map((r) => ({ profile: r.profile, side: r.side, filter: r.filter, decision: r.decision, reason: r.reason, segments: r.segments, blocked: r.blocked, unknownContext: r.unknownContext })),
     };
     writeFileSync(path.join(outDir, "summary.json"), JSON.stringify(summary, null, 2));
 

@@ -421,13 +421,13 @@ export function toLockedInput(trade: TrackedTrade): LockedTradeInput {
   };
 }
 
-/** Round-trip charges by component for all the position's lots, at its entry prices (options only). */
+/** Round-trip charges by component for all the position's lots, at its entry prices (stock legs at cash-equity rates). */
 function chargesBreakdownOf(trade: TrackedTrade): Record<string, number> | null {
   const legs = legsOf(trade);
   const prices = entryPrices(legs, (trade.entryFills as unknown as Fill[] | null) ?? null);
-  const options = legs.map((leg, i) => ({ ...leg, entryPrice: prices[i] })).filter((leg) => leg.optionType !== "EQ");
-  if (!options.length) return null;
-  const breakdown = transactionCostBreakdown(options, trade.lotSize);
+  const priced = legs.map((leg, i) => ({ ...leg, entryPrice: prices[i] }));
+  if (!priced.length) return null;
+  const breakdown = transactionCostBreakdown(priced, trade.lotSize);
   return Object.fromEntries(Object.entries(breakdown).map(([k, v]) => [k, Math.round(v * trade.lots * 100) / 100]));
 }
 
@@ -829,10 +829,10 @@ function resolveFills(legs: StrategyLegDto[], input: Array<{ index: number; pric
 }
 
 const signedNetPerUnit = (legs: StrategyLegDto[], prices: number[]) => Math.round(legs.reduce((sum, leg, i) => sum + (leg.action === "SELL" ? prices[i] : -prices[i]), 0) * 100) / 100;
-/** F&O charges only - cash-equity (stock) charges are not modelled, so stock legs add nothing here. */
+/** Round-trip charges at these prices - F&O rates for option legs, cash-equity rates (delivery / intraday) for stock legs. */
 const chargesFor = (legs: StrategyLegDto[], prices: number[], lotSize: number, lots: number) => {
-  const options = legs.map((leg, i) => ({ ...leg, entryPrice: prices[i] })).filter((leg) => leg.optionType !== "EQ");
-  return options.length ? Math.round(estimateTransactionCost(options, lotSize) * lots * 100) / 100 : 0;
+  const priced = legs.map((leg, i) => ({ ...leg, entryPrice: prices[i] }));
+  return priced.length ? Math.round(estimateTransactionCost(priced, lotSize) * lots * 100) / 100 : 0;
 };
 
 /** Charges when each leg has its own number of lots (a legged position). */
@@ -1269,7 +1269,7 @@ export async function lockOpportunity(userId: string, input: LockTradeInput, lin
       sourceStrategy,
       enteredAt: entered ? lockedAt : null,
       entryFills: entered ? ((reported ?? lockPrices.map((price, index) => ({ index, price, source: "MARKET_AT_CONFIRMATION" }))) as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
-      chargesEstimate: kind === "STOCK" ? null : chargesFor(legs, entryPrices, lotSize, lots),
+      chargesEstimate: chargesFor(legs, entryPrices, lotSize, lots),
     },
     {
       userId,
@@ -1925,8 +1925,7 @@ export async function compareTrade(userId: string, id: string, now = Date.now())
     return q && q.bid !== null && q.ask !== null && q.ask >= q.bid ? sum + ((q.ask - q.bid) / 2) * leg.lotSize * remainingLots : sum;
   }, 0);
   const mids = legs.map((leg, i) => midPrice(quotes[i]) ?? leg.ltp);
-  const fnoLegs = legs.every((leg) => leg.optionType !== "EQ");
-  const exitCostCurrent = trade.tradeState !== "ENTERED" ? 0 : Math.round(((fnoLegs ? chargesFor(legs, mids, trade.lotSize, remainingLots) / 2 : 0) + halfSpread) * 100) / 100;
+  const exitCostCurrent = trade.tradeState !== "ENTERED" ? 0 : Math.round((chargesFor(legs, mids, trade.lotSize, remainingLots) / 2 + halfSpread) * 100) / 100;
   const crossAlternatives = picked.accepted.slice(0, 3).map((candidate) => {
     const item = shared!.topOpportunities.find((row) => structureKey(row.underlyingSymbol, row.strategy, row.legs) === candidate.key)!;
     const entrySpread = Math.round(item.legs.reduce((sum, leg) => (leg.bid !== null && leg.ask !== null && leg.ask >= leg.bid ? sum + ((leg.ask - leg.bid) / 2) * leg.lotSize : sum), 0) * 100) / 100;

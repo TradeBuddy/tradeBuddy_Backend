@@ -38,7 +38,7 @@ import { needsOwnScan, splitForUser } from "./radarPersonalize.js";
 import type { PredictionDto } from "../models/prediction.model.js";
 import { confirmRadarReady, type ReadyWindow } from "./radarReadiness.js";
 import { applyTimeframeSignals, timeframeFitsAt } from "./timeframeSignal.service.js";
-import { applyHoldingOutlook, rankForShortHold, splitByHolding } from "./holdingOutlook.js";
+import { applyHoldingOutlook, rankForShortHold, splitByHoldEdge, splitByHolding } from "./holdingOutlook.js";
 import { structureKeyFor, type Incumbents } from "./opportunityRanking.js";
 
 let lastTickCounters = { accepted: 0, rejected: 0 };
@@ -172,6 +172,17 @@ const lastAppliedEvaluation = new Map<string, number>();
 export const STATUS_HYSTERESIS_POINTS = 5;
 const VALIDATION_HEARTBEAT_MS = 60_000;
 const SCORE_ALERT_MIN_INTERVAL_MS = 60_000;
+
+/**
+ * How long a tracked setup may be missing from scans before it is invalidated. A setup that misses one scan (a gate
+ * fails for a minute, the symbol's best structure swaps briefly) used to be invalidated at once and come back next
+ * scan as a new prediction - a fresh READY alert each time (one setup was announced ~45 times in 2 hours). Within
+ * this grace it keeps its state, version and "Ready since", so its return is not news. Expiry, a stock-wide no-trade
+ * reason (data not live, risk limits...) and a regime change are not delayed.
+ */
+export const MISSING_SCAN_GRACE_MS = 10 * 60_000;
+/** Per state map (shared scan, each personalized view): when each tracked setup was first missing from a scan. */
+const missingSinceByMap = new WeakMap<Map<string, PreviousOppState>, Map<string, number>>();
 
 /**
  * Next lifecycle status from the new score and the previous status, with
@@ -712,6 +723,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
   const now = Date.now();
   const seenKeys = new Set<string>();
   const noTradeReasonBySymbol = new Map<string, string>();
+  const regimeBySymbol = new Map<string, string>();
   const skippedSymbols = new Set<string>();
   const symbolDecisions: NonNullable<RadarSummaryDto["symbolDecisions"]> = [];
   let degradedSymbols = 0;
@@ -749,6 +761,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
         });
       }
       if (result.noOpportunityReason) noTradeReasonBySymbol.set(symbol, result.noOpportunityReason);
+      regimeBySymbol.set(symbol, regime.condition);
       if (regime.dataQuality?.status === "STALE" || regime.dataQuality?.status === "POOR") degradedSymbols++;
       scannedSymbols++;
 
@@ -1015,6 +1028,9 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
   // (INVALIDATED). Runs for personalized state too (Part 18): a user's own
   // view gets the same transitions, reported in `recentlyInvalidated`.
   const recentlyInvalidated: RadarSummaryDto["recentlyInvalidated"] = [];
+  let missingSince = missingSinceByMap.get(stateMap);
+  if (!missingSince) missingSinceByMap.set(stateMap, (missingSince = new Map()));
+  for (const key of missingSince.keys()) if (seenKeys.has(key) || !stateMap.has(key)) missingSince.delete(key);
   for (const [oppKey, prevState] of stateMap) {
     if (seenKeys.has(oppKey) || prevState.status === "INVALIDATED" || prevState.status === "EXPIRED" || skippedSymbols.has(prevState.symbol)) {
       continue;
@@ -1025,6 +1041,16 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
 
     const { symbol, strategy } = prevState;
     const isExpired = prevState.expiry !== null && new Date(prevState.expiry).getTime() <= now;
+    // A short absence is not an invalidation - see MISSING_SCAN_GRACE_MS. Only a blip qualifies: the stock still
+    // evaluated cleanly (no stock-wide no-trade reason) in the same regime. A stated reason or a regime change is a
+    // real invalidation and goes out at once.
+    const blip = !noTradeReasonBySymbol.has(symbol) && regimeBySymbol.get(symbol) === prevState.regimeCondition;
+    if (!isExpired && blip) {
+      const since = missingSince.get(oppKey) ?? now;
+      missingSince.set(oppKey, since);
+      if (now - since < MISSING_SCAN_GRACE_MS) continue;
+    }
+    missingSince.delete(oppKey);
     const newState: OpportunityLifecycleStatus = isExpired ? "EXPIRED" : "INVALIDATED";
     const reason = isExpired ? "Reached expiry" : noTradeReasonBySymbol.get(symbol) ?? "No longer qualifies under current market conditions";
 
@@ -1307,11 +1333,13 @@ export async function personalizeSummary(summary: RadarSummaryDto, userId: strin
     });
     // Read over the user's own hold - a setup that pays only if held far longer is hidden, with the reason.
     const held = splitByHolding(applyHoldingOutlook(await applyTimeframeSignals(kept, user.traderType), user.traderType));
-    const signalled = rankForShortHold(held.kept, user.traderType);
+    // The same expected-edge bar the lock applies over this user's hold - so the list never offers what locking refuses.
+    const edged = splitByHoldEdge(held.kept, user.traderType);
+    const signalled = rankForShortHold(edged.kept, user.traderType);
     signalled.forEach((opp, index) => {
       opp.rank = index + 1;
     });
-    blocked.push(...held.blocked);
+    blocked.push(...held.blocked, ...edged.blocked);
     logFunnel(`list:${userId}`, {
       traderType: user.traderType ?? null,
       symbolsReady: symbolsAt(signalled, "READY"),

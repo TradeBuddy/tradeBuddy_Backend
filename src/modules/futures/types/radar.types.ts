@@ -114,8 +114,10 @@ export interface BacktestEvidence {
   /** Spec §9 state (VALIDATED / PRELIMINARY / FAILED ...). */
   validationStatus?: string | null;
   checks?: ValidationCheck[];
-  /** Spec §17 lifecycle state (ACTIVE needed when approval is required). */
+  /** Spec §17 lifecycle state (calculations/lifecycle.ts) - only ACTIVE can make a setup READY. */
   lifecycle?: string | null;
+  /** The lifecycle allows forward paper trading (HISTORICAL_PASSED, PAPER_TESTING, VALIDATED) - never READY by itself. */
+  paperEligible?: boolean;
   metrics?: Record<string, unknown> | null;
 }
 
@@ -204,6 +206,19 @@ export interface Profitability {
   grossLossAtStop: number; chargesAtStop: number; netLossAtStop: number; netLossAtStopWorstEntry: number;
   riskPerUnit: number; riskPerLot: number; slippageEstimate: number; slippageBps: number; note: string;
 }
+/**
+ * BEST_NOW: inside the better half of the entry zone (nearer the stop side for the planned risk); FAIR: inside the
+ * zone; WAIT_FOR_ENTRY: outside the zone - never chase, wait for price to come back; INSUFFICIENT_CAPITAL: valid setup,
+ * but one lot doesn't fit this user's risk budget / margin. Prices are as of the last radar evaluation.
+ */
+export interface EntryTiming {
+  label: "BEST_NOW" | "FAIR" | "WAIT_FOR_ENTRY" | "INSUFFICIENT_CAPITAL";
+  detail: string;
+  /** Price vs the zone, as a fraction of its width from the better edge (0 = best edge, 1 = worst edge, <0 / >1 outside). */
+  zonePosition: number | null;
+  priceAsOf: string | null;
+}
+
 export interface Eligibility {
   status: "ELIGIBLE" | "BLOCKED" | "NOT_ASSESSED";
   reasons: string[];
@@ -308,6 +323,8 @@ export interface FuturesPrediction {
   rank?: { group: number; score: number; factors: string[] };
   /** Spec §17 user-specific capital eligibility (set per request). */
   eligibility?: Eligibility;
+  /** READY only, per user (Phase 11): where the price sits in the entry zone, or INSUFFICIENT_CAPITAL. Null otherwise. */
+  entryTiming?: EntryTiming | null;
   /** The candidate strategy's validation record for any status (READY uses `backtest` as the gate). */
   validationEvidence?: BacktestEvidence | null;
   /** Spec §18 separate risk assessments (set per request). */

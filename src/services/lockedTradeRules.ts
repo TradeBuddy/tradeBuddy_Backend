@@ -2715,7 +2715,9 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
   if (reasons.length === 0) {
     reasons.push(pnl === null || headline === null
       ? "Monitoring"
-      : `${pnlWord.charAt(0).toUpperCase()}${pnlWord.slice(1)} P&L ${inr(headline)}${Math.abs(headline - pnl) >= 1 ? ` (${inr(pnl)} closing now at bid/ask, before charges)` : ""} - conditions unchanged`);
+      // No P&L in this line: it is taken at this pass, on its own basis, and next to the card's live figure (and its
+      // close-now breakdown) a second number read as a contradiction. The card and pnl object carry the money.
+      : "Conditions unchanged since entry - holding to plan.");
   }
 
   return {

@@ -24,7 +24,7 @@ import { evidenceLookup, loadReplayVerdicts } from "./futuresEvidence.service.js
 import { flatten, sessionAllows, summarizeSignals } from "./futuresSignal.service.js";
 import { dataStatusOf, sessionStatus } from "./futuresSession.service.js";
 import { recountReadiness } from "../strategies/engine.js";
-import type { ContractInfo, Eligibility } from "../types/radar.types.js";
+import type { ContractInfo, Eligibility, EntryTiming } from "../types/radar.types.js";
 import { sectorOf } from "../../../services/sector.service.js";
 import { sessionFor } from "../../../services/exchangeCalendar.js";
 import { isIndianMarketOpen, getSessionPhase } from "../../../utils/marketHours.js";
@@ -417,7 +417,39 @@ export function rankOf(p: FuturesPrediction, cfg: RadarConfig): NonNullable<Futu
   if (h && h.evaluated >= w.minHistorySample && h.avgNetR !== null) { const v = w.history * Math.max(0, Math.min(1, h.avgNetR + 0.5)); score += v; factors.push(`history ${h.evaluated} signals, avg ${h.avgNetR.toFixed(2)}R → +${v.toFixed(1)}`); }
   else factors.push(`history: insufficient evidence (${h?.evaluated ?? 0} of ${w.minHistorySample} evaluated) - not counted`);
   if (p.dataStatus && p.dataStatus !== "LIVE" && p.dataStatus !== "HISTORICAL_ONLY") { score -= 10; factors.push(`data ${p.dataStatus.toLowerCase().replace(/_/g, " ")} → −10`); }
+  // Phase 11: inside READY, an entry available now ranks above one to wait for, and above one this user can't size.
+  const timing = p.entryTiming?.label;
+  if (timing === "WAIT_FOR_ENTRY") { score -= 5; factors.push("outside the entry zone → −5"); }
+  else if (timing === "INSUFFICIENT_CAPITAL") { score -= 10; factors.push("doesn't fit your capital → −10"); }
   return { group: STATUS_GROUP[c.status] ?? 9, score: Math.round(score * 10) / 10, factors };
+}
+
+/**
+ * Phase 11 entry timing for a READY setup (null for anything else). Capital first: a setup this user can't size is
+ * INSUFFICIENT_CAPITAL whatever the price. Then the price against the entry zone, measured from the better edge (the
+ * low edge for a BUY, the high edge for a SELL): the better half = BEST_NOW, the rest of the zone = FAIR, outside =
+ * WAIT_FOR_ENTRY (beyond the far edge = don't chase; on the near side = the setup is not confirmed at this price).
+ */
+export function entryTimingOf(p: Pick<FuturesPrediction, "classification" | "entryRange" | "referencePrice" | "stopLoss" | "lastQuoteAt">, eligibility: Pick<Eligibility, "riskLots" | "marginLots" | "status" | "reasons"> | null): EntryTiming | null {
+  const c = p.classification;
+  if (c.status !== "READY" || (c.direction !== "BUY" && c.direction !== "SELL")) return null;
+  const asOf = p.lastQuoteAt ?? null;
+  if (eligibility && ((eligibility.riskLots !== null && eligibility.riskLots < 1) || (eligibility.marginLots !== null && eligibility.marginLots < 1))) {
+    const why = eligibility.reasons.find((r) => /risk budget|margin/i.test(r)) ?? "One lot doesn't fit your capital limits";
+    return { label: "INSUFFICIENT_CAPITAL", detail: why, zonePosition: null, priceAsOf: asOf };
+  }
+  const { minimum: lo, maximum: hi } = p.entryRange;
+  const price = p.referencePrice;
+  if (lo === null || hi === null || price === null) return null;
+  const width = Math.max(hi - lo, 0);
+  const fromBetter = c.direction === "BUY" ? price - lo : hi - price;
+  const pos = width > 0 ? fromBetter / width : fromBetter === 0 ? 0 : fromBetter > 0 ? 2 : -1;
+  const r = (v: number) => Math.round(v * 100) / 100;
+  const zone = `${lo}–${hi}`;
+  if (pos < 0) return { label: "WAIT_FOR_ENTRY", detail: `Price ${price} is ${c.direction === "BUY" ? "below" : "above"} the entry zone ${zone} - not confirmed at this price; wait for it to come back into the zone`, zonePosition: r(pos), priceAsOf: asOf };
+  if (pos > 1) return { label: "WAIT_FOR_ENTRY", detail: `Price ${price} has moved ${c.direction === "BUY" ? "above" : "below"} the entry zone ${zone} - don't chase; wait for a pullback into the zone`, zonePosition: r(pos), priceAsOf: asOf };
+  if (pos <= 0.5) return { label: "BEST_NOW", detail: `Price ${price} is in the better half of the entry zone ${zone}`, zonePosition: r(pos), priceAsOf: asOf };
+  return { label: "FAIR", detail: `Price ${price} is inside the entry zone ${zone}, toward the less favourable edge`, zonePosition: r(pos), priceAsOf: asOf };
 }
 
 /**
@@ -503,7 +535,7 @@ export async function getRadar(userId: string, query: RadarQuery = {}) {
         { key: "capital", label: "Margin and risk limits (your capital)", group: "CAPITAL" as const, passed: eligibility.status === "BLOCKED" && out.signal !== FuturesSignal.NO_TRADE ? false : eligibility.status === "NOT_ASSESSED" && !capital ? null : eligibility.riskLots !== null ? eligibility.riskLots >= 1 : null, detail: eligibility.reasons[eligibility.reasons.length - 1] ?? "" },
       ];
       const readiness = out.readiness ? recountReadiness({ ...out.readiness, items: [...out.readiness.items.filter((i) => i.key !== "duplicate" && i.key !== "capital"), ...extra] }) : out.readiness;
-      const withAll = { ...out, readiness, eligibility };
+      const withAll = { ...out, readiness, eligibility, entryTiming: entryTimingOf(out, eligibility) };
       return { ...withAll, rank: rankOf(withAll, cfg) };
     });
   const items = all

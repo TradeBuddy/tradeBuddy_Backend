@@ -5,9 +5,9 @@ import type { ExpectedMoveDto, StrategyLegDto, StrategyType } from "../models/st
 import { blackScholes, normPdf } from "../utils/blackScholes.js";
 import { istDateKey } from "../utils/marketHours.js";
 import { sessionFor } from "./exchangeCalendar.js";
-import { computeExpectedMove, entryPrice, estimateTransactionCost } from "./payoff.service.js";
+import { computeExpectedMove, entryPrice, estimateTransactionCost, expectedValueAtExit } from "./payoff.service.js";
 import { holdingPeriodFor, HOLDING_PERIODS, type HoldingModel } from "./traderProfile.js";
-import { strategyBias } from "./strategyCatalog.js";
+import { STRATEGY_CATALOG, strategyBias } from "./strategyCatalog.js";
 
 /**
  * The radar's expected move and probability of profit are measured to expiry - right for a position held there,
@@ -226,6 +226,50 @@ export function splitByHolding(opportunities: RankedOpportunityDto[]): { kept: R
     const reason = holdingBlockReason(opp.holdingOutlook, opp.strategy);
     if (reason) blocked.push({ underlyingSymbol: opp.underlyingSymbol, strategy: opp.strategy, strategyLabel: opp.strategyLabel, reason });
     else kept.push(opp);
+  }
+  return { kept, blocked };
+}
+
+/**
+ * The shared radar list measures each setup's expected edge to expiry (it has no viewer). Locking re-runs the engine
+ * for the viewer, and for a multi-day (SWING) hold that ends before expiry the gate measures the edge over that hold
+ * instead (strategyGates: EXPECTED_EDGE_BELOW_COSTS). So the list showed setups as "Ready, +₹925 expected" that the
+ * lock then refused ("₹116 over your hold doesn't beat costs + risk buffer"). Here every row of a viewer with such a
+ * hold gets the same measure and the same bar: its expected edge is restated over the hold, and a row that falls below
+ * costs + the risk buffer moves to blockedForYou with the lock's own reason. Rows without a SWING hold, without an edge
+ * to restate, or that hedge a holding (requiresHolding - the gate skips them too) pass unchanged.
+ */
+export function splitByHoldEdge(
+  opportunities: RankedOpportunityDto[],
+  traderType: TraderType | null | undefined,
+  now = Date.now()
+): { kept: RankedOpportunityDto[]; blocked: Array<{ underlyingSymbol: string; strategy: RankedOpportunityDto["strategy"]; strategyLabel: string; reason: string }> } {
+  if (!traderType) return { kept: opportunities, blocked: [] };
+  const kept: RankedOpportunityDto[] = [];
+  const blocked: Array<{ underlyingSymbol: string; strategy: RankedOpportunityDto["strategy"]; strategyLabel: string; reason: string }> = [];
+  const r = (value: number, places: number) => Math.round(value * 10 ** places) / 10 ** places;
+  for (const opp of opportunities) {
+    const base = opp.expectedEdge;
+    const firstExpiry = firstExpiryOf(opp.legs ?? []);
+    const hold = base && firstExpiry !== null && !STRATEGY_CATALOG[opp.strategy]?.requiresHolding ? holdingHorizon(traderType, opp.strategy, firstExpiry, now) : null;
+    const lotSize = opp.legs?.find((leg) => leg.optionType !== "EQ")?.lotSize ?? opp.legs?.[0]?.lotSize ?? 1;
+    const ev = base && hold?.model === "SWING" ? expectedValueAtExit(opp.legs, lotSize, opp.spotPrice, base.forecastVol, hold.exitAt, hold.varianceYears) : null;
+    if (!base || !hold || ev === null) {
+      kept.push(opp);
+      continue;
+    }
+    const netEdge = ev - base.costs;
+    const buffer = (env.strategy.edgeRiskBufferPercent / 100) * base.risk;
+    if (netEdge < buffer) {
+      blocked.push({
+        underlyingSymbol: opp.underlyingSymbol,
+        strategy: opp.strategy,
+        strategyLabel: opp.strategyLabel,
+        reason: `Expected edge over your hold (${hold.label.toLowerCase()}, closed across the spread) ₹${r(ev, 2)} doesn't beat costs ₹${r(base.costs, 2)} + risk buffer ₹${r(buffer, 2)}`,
+      });
+      continue;
+    }
+    kept.push({ ...opp, expectedEdge: { ...base, expectedValue: r(ev, 2), netEdge: r(netEdge, 2), edgePerRisk: r(netEdge / base.risk, 4), horizon: hold.label } });
   }
   return { kept, blocked };
 }

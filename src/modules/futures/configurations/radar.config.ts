@@ -177,6 +177,12 @@ export const radarConfigSchema = z.object({
     minimumCohortSample: z.number().int().min(1).default(30),
     referenceCapital: z.number().positive().default(500_000),
     requireApproval: z.boolean().default(true),
+    /**
+     * Which forward trades count as paper evidence: SIGNAL (published READY setups) and RESEARCH (automatic paper
+     * trades of strategies that passed history - see calculations/lifecycle.ts). Without RESEARCH no strategy could
+     * ever collect its first forward trades, because SIGNAL trades need READY and READY needs forward trades.
+     */
+    paperEvidenceTracks: z.array(z.enum(["SIGNAL", "RESEARCH"])).min(1).default(["SIGNAL", "RESEARCH"]),
   }).default({}),
   /** Transparent reliability weights (spec §11); total 100. */
   reliability: z.object({

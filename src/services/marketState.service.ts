@@ -1,4 +1,5 @@
 import type { StrategyType } from "../models/strategy.model.js";
+import { detectGapAndGo, type GapAndGo } from "./swingRules.js";
 import type { IndiaVixDetailsDto, MarketCondition } from "../models/marketRegime.model.js";
 import type { IntradayState } from "./intradayBars.service.js";
 import type { ReasonCode } from "./reasonCodes.js";
@@ -14,6 +15,8 @@ import type { ReasonCode } from "./reasonCodes.js";
  */
 
 export interface OhlcPoint {
+  /** Session open - optional; the gap-and-go read needs it. */
+  open?: number | null;
   high: number;
   low: number;
   close: number;
@@ -34,6 +37,12 @@ export interface TrendComponents {
   rsi14: number | null;
   macdHistogram: number | null;
   roc10: number | null;
+  /** Latest daily close. */
+  close?: number | null;
+  /** % change over the last 63 sessions (~3 months) - relative strength against the benchmark is built from it. */
+  roc63?: number | null;
+  /** The latest session was a gap-and-go (swingRules.detectGapAndGo); null when it wasn't or can't be told. */
+  gapAndGo?: GapAndGo | null;
   /** Last two swing pivots: higher highs + higher lows, lower highs + lower lows, or mixed. */
   swing: "HH_HL" | "LH_LL" | "MIXED" | null;
   /** -1..1 mean of the available components; null below MIN_TREND_BARS of history. */
@@ -161,6 +170,7 @@ export function computeTrendComponents(points: OhlcPoint[]): TrendComponents {
     macdHistogram = (macd.at(-1) as number) - (signal.at(-1) as number);
   }
   const roc10 = closes.length > 10 && closes[closes.length - 11] > 0 ? ((closes.at(-1) as number) / closes[closes.length - 11] - 1) * 100 : null;
+  const roc63 = closes.length > 63 && closes[closes.length - 64] > 0 ? ((closes.at(-1) as number) / closes[closes.length - 64] - 1) * 100 : null;
   const swing = swingStructure(points);
 
   const components: Array<{ name: string; score: number }> = [];
@@ -197,6 +207,9 @@ export function computeTrendComponents(points: OhlcPoint[]): TrendComponents {
     rsi14: r === null ? null : round(r),
     macdHistogram: macdHistogram === null ? null : round(macdHistogram, 3),
     roc10: roc10 === null ? null : round(roc10),
+    close: last === null ? null : round(last),
+    roc63: roc63 === null ? null : round(roc63),
+    gapAndGo: detectGapAndGo(points, s50),
     swing,
     trendScore: points.length >= MIN_TREND_BARS && components.length >= 4 ? round(mean(components.map((c) => c.score)), 3) : null,
     components: components.map((c) => ({ name: c.name, score: round(c.score, 3) })),

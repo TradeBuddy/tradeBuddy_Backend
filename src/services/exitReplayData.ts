@@ -11,6 +11,21 @@ import { buildExitPlan } from "./strategyGates.js";
 
 const DAY_MS = 86_400_000;
 
+/**
+ * Option snapshots are recorded without the underlying's price, and a replay needs it (entry payoff, spot-based
+ * rules). Fills each tick's missing `underlyingPrice` from the underlying's own minute series - its last price at or
+ * before that minute, and never one older than `maxAgeMs` (a stale spot is left out, not carried forward). Pure.
+ */
+export function withUnderlyingPrice(ticks: ReplayTick[], spot: ReplayTick[], maxAgeMs = 5 * 60_000): ReplayTick[] {
+  let j = -1;
+  return ticks.map((tick) => {
+    if (tick.underlyingPrice !== null && tick.underlyingPrice > 0) return tick;
+    while (j + 1 < spot.length && spot[j + 1].at <= tick.at) j++;
+    const s = j >= 0 ? spot[j] : null;
+    return s && tick.at - s.at <= maxAgeMs && s.ltp > 0 ? { ...tick, underlyingPrice: s.ltp } : tick;
+  });
+}
+
 /** The recommendation entered at the first minute after `generatedAt` where every leg has a quote. */
 export function candidateFromRecommendation(row: { id: string; underlyingSymbol: string; strategy: string; legs: unknown; expiry: Date; generatedAt: Date }, series: Map<string, ReplayTick[]>, lots: number): ReplayCandidate | null {
   const legs = row.legs as StrategyLegDto[];

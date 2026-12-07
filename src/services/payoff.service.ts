@@ -33,14 +33,20 @@ export interface ChargesBreakdown {
   sebi: number;
   gst: number;
   stampDuty: number;
+  /** Depository charge on selling delivery shares - only present when a delivery stock leg is in the trade. */
+  dp?: number;
   total: number;
 }
 
-/** The same round-trip charges as estimateTransactionCost, split by component (brokerage, STT, exchange, SEBI, GST, stamp duty). */
+/**
+ * The same round-trip charges as estimateTransactionCost, split by component (brokerage, STT, exchange, SEBI, GST,
+ * stamp duty, and DP for delivery stock). Option legs use the F&O rates; a stock (EQ) leg uses cash-equity rates - a
+ * BUY is held as delivery (STT both sides + DP on the sell), a SELL-first leg is an intraday short.
+ */
 export function transactionCostBreakdown(legs: StrategyLegDto[], lotSize: number): ChargesBreakdown {
   const c = env.charges;
-  const out = { brokerage: 0, stt: 0, exchange: 0, sebi: 0, gst: 0, stampDuty: 0 };
-  const side = (action: "BUY" | "SELL", turnover: number) => {
+  const out = { brokerage: 0, stt: 0, exchange: 0, sebi: 0, gst: 0, stampDuty: 0, dp: 0 };
+  const fnoSide = (action: "BUY" | "SELL", turnover: number) => {
     const exchangeTxn = (turnover * c.exchangeTxnPercent) / 100;
     const sebi = (turnover * c.sebiFeePercent) / 100;
     out.brokerage += c.brokeragePerOrder;
@@ -50,16 +56,39 @@ export function transactionCostBreakdown(legs: StrategyLegDto[], lotSize: number
     if (action === "SELL") out.stt += (turnover * c.sttSellPercent) / 100;
     else out.stampDuty += (turnover * c.stampDutyBuyPercent) / 100;
   };
+  const equitySide = (action: "BUY" | "SELL", turnover: number, delivery: boolean) => {
+    const rates = delivery ? c.equityDelivery : c.equityIntraday;
+    const brokerage = Math.min(rates.brokeragePerOrder, (turnover * rates.brokerageMaxPercent) / 100);
+    const exchangeTxn = (turnover * rates.exchangeTxnPercent) / 100;
+    const sebi = (turnover * c.sebiFeePercent) / 100;
+    const dp = delivery && action === "SELL" ? c.equityDelivery.dpChargePerSell : 0;
+    out.brokerage += brokerage;
+    out.exchange += exchangeTxn;
+    out.sebi += sebi;
+    out.dp += dp;
+    out.gst += ((brokerage + exchangeTxn + sebi + dp) * c.gstPercent) / 100;
+    if (delivery) out.stt += (turnover * c.equityDelivery.sttPercent) / 100;
+    else if (action === "SELL") out.stt += (turnover * c.equityIntraday.sttSellPercent) / 100;
+    if (action === "BUY") out.stampDuty += (turnover * rates.stampDutyBuyPercent) / 100;
+  };
   for (const leg of legs) {
     // Shares already held aren't a new order - no charges to open them.
     if (leg.existingPosition) continue;
     const turnover = entryPrice(leg) * lotSize;
-    side(leg.action, turnover);
-    side(leg.action === "BUY" ? "SELL" : "BUY", turnover);
+    const closing = leg.action === "BUY" ? "SELL" : "BUY";
+    if (leg.optionType === "EQ") {
+      const delivery = leg.action === "BUY";
+      equitySide(leg.action, turnover, delivery);
+      equitySide(closing, turnover, delivery);
+    } else {
+      fnoSide(leg.action, turnover);
+      fnoSide(closing, turnover);
+    }
   }
   const r = (x: number) => Math.round(x * 100) / 100;
   const parts = { brokerage: r(out.brokerage), stt: r(out.stt), exchange: r(out.exchange), sebi: r(out.sebi), gst: r(out.gst), stampDuty: r(out.stampDuty) };
-  return { ...parts, total: r(out.brokerage + out.stt + out.exchange + out.sebi + out.gst + out.stampDuty) };
+  const total = r(out.brokerage + out.stt + out.exchange + out.sebi + out.gst + out.stampDuty + out.dp);
+  return out.dp > 0 ? { ...parts, dp: r(out.dp), total } : { ...parts, total };
 }
 
 export function estimateTransactionCost(legs: StrategyLegDto[], lotSize: number): number {

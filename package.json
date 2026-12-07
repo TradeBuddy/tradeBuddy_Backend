@@ -44,6 +44,7 @@
     "backtest:stress": "tsx scripts/stressBacktest.ts",
     "backtest:timeframes": "tsx scripts/backtestTimeframes.ts",
     "backtest:universe": "tsx scripts/backtestUniverse.ts",
+    "backtest:ready": "tsx scripts/backtestReady.ts",
     "analyze:score-cutoff": "tsx scripts/scoreCutoffAnalysis.ts",
     "report:eod": "tsx scripts/endOfDayReport.ts",
     "backup": "tsx scripts/backup.ts"

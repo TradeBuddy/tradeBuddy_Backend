@@ -8,6 +8,8 @@ import { RADAR_CONFIG_KEY, type RadarConfig } from "../configurations/radar.conf
 import type { Profile, Side } from "../strategies/types.js";
 import type { BacktestEvidence, TradeOutcomeModel } from "../types/radar.types.js";
 import { getBacktest, startBacktest } from "./futuresBacktest.service.js";
+import { checksFromJson, lifecycleOf, type LifecycleDecision } from "../calculations/lifecycle.js";
+import type { ValidationCheck } from "../calculations/strategyValidation.js";
 
 /**
  * Backtest evidence gate for the Futures Radar: a BUY / SELL is shown only when that same profile + strategy + side
@@ -176,6 +178,9 @@ export async function refreshEvidence(): Promise<void> {
     const result = await runReplay({ profiles: cfg.profiles as Profile[] });
     resetEvidenceCache();
     logger.info({ runId: result.runId, profiles: cfg.profiles }, "Futures validation refreshed (signal replay)");
+    // Spec §13: an ACTIVE strategy whose fresh evidence degraded or failed is suspended until re-validated + approved.
+    const { applyAutoSuspensions } = await import("./futuresLifecycle.service.js");
+    await applyAutoSuspensions().catch((error) => logger.error({ error }, "Futures auto-suspension check failed"));
     return;
   }
   const admin = await prisma.user.findFirst({ where: { role: "ADMIN" }, select: { id: true } });
@@ -218,6 +223,15 @@ export interface ReplayVerdictRecord {
   t1HitRate?: number | null;
   stopBeforeT1Rate?: number | null;
   outcome?: TradeOutcomeModel | null;
+  /** Strict lifecycle (calculations/lifecycle.ts). Set on every live record; when present it alone decides `passed`. */
+  lifecycle?: LifecycleDecision;
+  /** The strict validation status (validationStateOf) behind the lifecycle. */
+  strictStatus?: string | null;
+  /** The strict validation record itself (same run) - null when the run has none for this key. */
+  strict?: { strategyVersion: number; evidenceStatus: string; checks: ValidationCheck[] } | null;
+  /** Evaluated forward trades of the current version, and the version the lifecycle was judged for. */
+  forwardTrades?: number;
+  strategyVersion?: number;
 }
 
 /** Pure: the trade-outcome model from a validation row's metrics / excursion / exits (null without usable trades). */
@@ -238,12 +252,20 @@ const PASSING = new Set(["VALIDATED", "CONDITIONALLY_VALIDATED"]);
 
 /** Pure: a replay verdict as radar evidence. Only VALIDATED / CONDITIONALLY_VALIDATED may make a setup READY. */
 export function judgeReplayVerdict(record: ReplayVerdictRecord | null, gate: EvidenceGate, now: number): BacktestEvidence {
-  if (!record) return { passed: false, verdict: "NOT_VALIDATED", reliabilityScore: null, detail: "No validation yet for this strategy + direction + profile - run the signal replay", trades: 0, totalNet: null, profitFactor: null, winRate: null, runId: null, testedAt: null, period: null, profitablePeriods: null, periods: null };
+  if (!record) return { passed: false, verdict: "NOT_VALIDATED", lifecycle: "BACKTESTING", paperEligible: false, reliabilityScore: null, detail: "No validation yet for this strategy + direction + profile - run the signal replay", trades: 0, totalNet: null, profitFactor: null, winRate: null, runId: null, testedAt: null, period: null, profitablePeriods: null, periods: null };
   const pf = record.profitFactor === null ? "n/a" : record.profitFactor.toFixed(2);
   const summary = `${record.trades} trades, ${rupees(record.netPnl)}, profit factor ${pf}, reliability ${record.reliabilityScore ?? "n/a"}/100`;
   const base = { trades: record.trades, totalNet: record.netPnl, profitFactor: record.profitFactor, winRate: record.winRate, runId: record.runId, testedAt: record.finishedAt, period: record.period, profitablePeriods: null, periods: null, reliabilityScore: record.reliabilityScore, t1HitRate: record.t1HitRate ?? null, stopBeforeT1Rate: record.stopBeforeT1Rate ?? null, expectancyR: record.expectancyR ?? null, outcome: record.outcome ?? null };
   const ageDays = (now - Date.parse(record.finishedAt)) / DAY;
-  if (ageDays > gate.maximumAgeDays) return { ...base, passed: false, verdict: "NOT_VALIDATED", detail: `Validation is ${Math.floor(ageDays)} days old (max ${gate.maximumAgeDays}) - rerun the signal replay` };
+  const lc = record.lifecycle;
+  // Stale evidence can't make anything READY, but a strategy already in forward testing keeps paper trading.
+  if (ageDays > gate.maximumAgeDays) return { ...base, passed: false, verdict: "NOT_VALIDATED", lifecycle: lc?.state ?? null, paperEligible: lc?.paperEligible ?? false, detail: `Validation is ${Math.floor(ageDays)} days old (max ${gate.maximumAgeDays}) - rerun the signal replay` };
+  if (lc) {
+    // Strict path (live radar): READY only for an ACTIVE lifecycle - validated on history AND forward paper trades,
+    // and approved when approval is required. FAILED / SUSPENDED read as FAILED so the engine shows AVOID.
+    const verdict = lc.state === "FAILED" || lc.state === "SUSPENDED" ? "FAILED" : lc.recommendable ? "VALIDATED" : lc.state;
+    return { ...base, passed: lc.recommendable, verdict, lifecycle: lc.state, paperEligible: lc.paperEligible, validationStatus: record.strictStatus ?? null, detail: `${lc.state.replace(/_/g, " ")}: ${lc.reason} - ${summary}` };
+  }
   if (PASSING.has(record.status)) return { ...base, passed: true, verdict: record.status, detail: `${record.status}: ${summary}` };
   return { ...base, passed: false, verdict: record.status, detail: `${record.status}: ${summary}${record.reasons.length ? ` - ${record.reasons.slice(0, 2).join("; ")}` : ""}` };
 }
@@ -286,15 +308,46 @@ export function replayVerdictsFrom(runs: ReplayRunRow[]): Map<string, ReplayVerd
   return records;
 }
 
-/** Trusted replay verdicts (see replayVerdictsFrom), cached for CACHE_MS. */
+/** Evaluated forward trades per `${profile}:${strategyId}:${side}:v${version}`, from the configured evidence tracks. */
+export async function forwardTradeCounts(tracks: string[]): Promise<Map<string, number>> {
+  const rows = await prisma.futuresPrediction.findMany({
+    where: { track: { in: tracks }, evaluation: { is: { isFinal: true, lifecycleStatus: "EVALUATED" } } },
+    select: { profile: true, strategyId: true, strategyVersion: true, signal: true },
+  });
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    const key = `${r.profile}:${r.strategyId}:${r.signal}:v${r.strategyVersion}`;
+    out.set(key, (out.get(key) ?? 0) + 1);
+  }
+  return out;
+}
+
+/** Latest administrator / monitor promotion per `${profile}:${strategyId}:${side}:v${version}`. */
+export async function latestPromotions(): Promise<Map<string, { toState: string; strategyVersion: number; actor: string; createdAt: string }>> {
+  const rows = await prisma.futuresStrategyPromotion.findMany({ orderBy: { createdAt: "desc" }, take: 2000 });
+  const out = new Map<string, { toState: string; strategyVersion: number; actor: string; createdAt: string }>();
+  for (const r of rows) {
+    const key = `${r.profile}:${r.strategyId}:${r.side}:v${r.strategyVersion}`;
+    if (!out.has(key)) out.set(key, { toState: r.toState, strategyVersion: r.strategyVersion, actor: r.actor, createdAt: r.createdAt.toISOString() });
+  }
+  return out;
+}
+
+/**
+ * Trusted replay verdicts (see replayVerdictsFrom) with the strict lifecycle attached, cached for CACHE_MS. The summary
+ * verdict alone is NOT enough to recommend: it accepts CONDITIONALLY_VALIDATED and never looks at forward trades. The
+ * live gate decides on the same run's strict validation record (validationStateOf: every historical check, out of
+ * sample, forward paper trading), the strategy's current version and the administrator's approval.
+ */
 export async function loadReplayVerdicts(now = Date.now()): Promise<Map<string, ReplayVerdictRecord>> {
   if (now - replayCache.at < CACHE_MS) return replayCache.records;
   const runs = await prisma.futuresReplayRun.findMany({ where: { status: "DONE" }, orderBy: { finishedAt: "desc" }, take: 50, select: { id: true, params: true, summary: true, finishedAt: true } });
   const records = replayVerdictsFrom(runs);
+  const strict = new Map<string, { strategyVersion: number; evidenceStatus: string; status: string; checks: ValidationCheck[] }>();
   // Target-before-stop rates from the same runs' strategy validations (spec: probability-based, not just a score).
   const runIds = [...new Set([...records.values()].map((r) => r.runId))];
   if (runIds.length) {
-    const rows = await prisma.futuresStrategyValidation.findMany({ where: { runId: { in: runIds } }, select: { runId: true, profile: true, strategyId: true, side: true, exits: true, metrics: true, excursion: true } });
+    const rows = await prisma.futuresStrategyValidation.findMany({ where: { runId: { in: runIds } }, select: { runId: true, profile: true, strategyId: true, strategyVersion: true, side: true, status: true, evidenceStatus: true, checks: true, exits: true, metrics: true, excursion: true } });
     for (const row of rows) {
       const rec = records.get(`${row.profile}:${row.strategyId}:${row.side}`);
       if (!rec || rec.runId !== row.runId) continue;
@@ -302,7 +355,28 @@ export async function loadReplayVerdicts(now = Date.now()): Promise<Map<string, 
       rec.t1HitRate = typeof ex.t1HitRate === "number" ? ex.t1HitRate : null;
       rec.stopBeforeT1Rate = typeof ex.stopBeforeT1Rate === "number" ? ex.stopBeforeT1Rate : null;
       rec.outcome = outcomeModelOf(row.metrics, row.excursion, row.exits);
+      rec.strictStatus = row.status;
+      strict.set(`${row.profile}:${row.strategyId}:${row.side}`, { strategyVersion: row.strategyVersion, evidenceStatus: row.evidenceStatus, status: row.status, checks: checksFromJson(row.checks) });
     }
+  }
+  const cfg = (await getActive<RadarConfig>(RADAR_CONFIG_KEY)).payload;
+  const { ALL_STRATEGIES } = await import("../strategies/catalog.js");
+  const [forward, promotions] = await Promise.all([forwardTradeCounts(cfg.validation.paperEvidenceTracks ?? ["SIGNAL", "RESEARCH"]), latestPromotions()]);
+  for (const [key, rec] of records) {
+    const strategyId = key.split(":")[1];
+    const version = ALL_STRATEGIES.find((s) => s.id === strategyId)?.version ?? 1;
+    const v = strict.get(key) ?? null;
+    rec.strict = v ? { strategyVersion: v.strategyVersion, evidenceStatus: v.evidenceStatus, checks: v.checks } : null;
+    rec.forwardTrades = forward.get(`${key}:v${version}`) ?? 0;
+    rec.strategyVersion = version;
+    rec.lifecycle = lifecycleOf({
+      enabled: cfg.enabledStrategies.includes(strategyId as never),
+      strategyVersion: version,
+      validation: v ? { strategyVersion: v.strategyVersion, evidenceStatus: v.evidenceStatus, checks: v.checks } : null,
+      forwardTrades: forward.get(`${key}:v${version}`) ?? 0,
+      requireApproval: cfg.validation.requireApproval,
+      promotion: promotions.get(`${key}:v${version}`) ?? null,
+    });
   }
   replayCache.at = now;
   replayCache.records = records;

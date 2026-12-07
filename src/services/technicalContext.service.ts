@@ -30,14 +30,15 @@ const CONTEXT_CACHE_TTL_MS = 60_000;
 const PIVOT_WINDOW = 2;
 
 export interface OhlcPoint {
+  open?: number | null;
   high: number;
   low: number;
   close: number;
   volume?: number | null;
 }
 
-function toOhlc(rows: Array<{ high: unknown; low: unknown; close: unknown; volume?: unknown }>): OhlcPoint[] {
-  return rows.map((row) => ({ high: Number(row.high), low: Number(row.low), close: Number(row.close), volume: row.volume === null || row.volume === undefined ? null : Number(row.volume) }));
+function toOhlc(rows: Array<{ open?: unknown; high: unknown; low: unknown; close: unknown; volume?: unknown }>): OhlcPoint[] {
+  return rows.map((row) => ({ open: row.open === null || row.open === undefined ? null : Number(row.open), high: Number(row.high), low: Number(row.low), close: Number(row.close), volume: row.volume === null || row.volume === undefined ? null : Number(row.volume) }));
 }
 
 function percentChange(points: OhlcPoint[]): number | null {

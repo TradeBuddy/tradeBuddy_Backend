@@ -44,6 +44,24 @@ function upstoxReason(error: unknown): string | null {
   return typeof message === "string" && message.trim() ? message.trim().slice(0, 200) : null;
 }
 
+/**
+ * A historical-candle request Upstox (or its Cloudflare edge) refused. `status` 429 = rate limited: wait `retryAfterMs`
+ * (from Retry-After) and retry - the request was fine. 401/403 = the session; 400 = the request itself (e.g. a date
+ * range the API won't serve for that interval) - retrying won't help.
+ */
+export class UpstoxHistoryError extends ExternalServiceError {
+  constructor(message: string, readonly status: number | null, readonly retryAfterMs: number | null, readonly reason: string | null) {
+    super(message);
+  }
+}
+
+function retryAfterMs(error: unknown): number | null {
+  if (!axios.isAxiosError(error)) return null;
+  const header = error.response?.headers?.["retry-after"];
+  const seconds = Number(Array.isArray(header) ? header[0] : header);
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+}
+
 export function buildLoginUrl(state: string, app: Pick<UpstoxAppAuth, "clientId">): string {
   const params = new URLSearchParams({
     client_id: app.clientId,
@@ -204,11 +222,15 @@ export async function getHistoricalCandles(
 
     return response.data;
   } catch (error) {
-    logger.error(
-      { error, instrumentKey, unit, interval, toDate, fromDate },
-      "Upstox historical candle fetch failed"
+    const status = axios.isAxiosError(error) ? error.response?.status ?? null : null;
+    const reason = upstoxReason(error);
+    logger.error({ status, reason, instrumentKey, unit, interval, toDate, fromDate }, "Upstox historical candle fetch failed");
+    throw new UpstoxHistoryError(
+      status === 429 ? "Upstox rate limit - retry later" : `Failed to fetch historical candles from Upstox${reason ? `: ${reason}` : ""}`,
+      status,
+      status === 429 ? retryAfterMs(error) : null,
+      reason
     );
-    throw new ExternalServiceError("Failed to fetch historical candles from Upstox");
   }
 }
 

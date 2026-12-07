@@ -23,7 +23,7 @@ import type { ArchiveRow } from "../src/repositories/marketSnapshot.repository.j
 import { REPLAY_POLICIES, replayTrade, summarize, summarizeBy, walkForward, type ReplayCandidate, type ReplayResult, type ReplayTick } from "../src/services/exitReplay.js";
 import { alertPrefsFor, type AlertPrefs } from "../src/services/lockedTradeRules.js";
 import { estimateTransactionCost } from "../src/services/payoff.service.js";
-import { candidateFromRecommendation } from "../src/services/exitReplayData.js";
+import { candidateFromRecommendation, withUnderlyingPrice } from "../src/services/exitReplayData.js";
 import { readArchivedRows } from "../src/services/snapshotArchive.service.js";
 
 const DAY_MS = 86_400_000;
@@ -100,6 +100,16 @@ async function main(): Promise<void> {
   const lastExpiry = Math.max(...rows.map((row) => row.expiry.getTime())) + DAY_MS;
   console.log(`Loading minute quotes for ${keys.length} instrument(s)...`);
   const series = await loadSeries(keys, fromDate, new Date(lastExpiry));
+  // Option rows carry no underlying price - fill it from each underlying's own minute series.
+  const legInstruments = await instrumentRepository.findByInstrumentKeys(keys);
+  const underlyingOfKey = new Map(legInstruments.map((i) => [i.instrumentKey, i.underlyingSymbol]));
+  const underlyings = (await Promise.all([...new Set(rows.map((row) => row.underlyingSymbol))].map((symbol) => instrumentRepository.findBySymbolIncludingInactive(symbol)))).filter((i) => i !== null);
+  const spotSeries = await loadSeries(underlyings.map((i) => i.instrumentKey), fromDate, new Date(lastExpiry));
+  const spotBySymbol = new Map(underlyings.map((i) => [i.symbol, spotSeries.get(i.instrumentKey) ?? []]));
+  for (const [key, ticks] of series) {
+    const spot = spotBySymbol.get(underlyingOfKey.get(key) ?? "");
+    if (spot?.length) series.set(key, withUnderlyingPrice(ticks, spot));
+  }
   const candidates = rows.map((row) => candidateFromRecommendation(row, series, lots)).filter((c): c is ReplayCandidate => c !== null);
   console.log(`${candidates.length} could be entered from recorded quotes (${rows.length - candidates.length} skipped: no quotes for a leg or the underlying)\n`);
   if (candidates.length === 0) return;

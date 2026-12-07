@@ -276,8 +276,13 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
   let research = false;
   /** A paused style is still analysed (and research is paper tracked) but never READY. Replays simulate it regardless. */
   const paused = !ctx.researchReplay && (cfg.pausedProfiles ?? []).includes(f.profile);
-  /** Research (automatic paper tracking) only for the configured focus combinations; others stay plain WATCH. */
-  const inFocus = (c: { side: Side; strategy: StrategyResult }) => permissionFor(cfg, f.profile, c.strategy.id, c.side).paperTradingEnabled || (cfg.researchFocus ?? []).includes(`${f.profile}:${c.strategy.id}:${c.side}`);
+  /**
+   * Research (automatic forward paper tracking): the configured focus combinations, plus every strategy whose lifecycle
+   * earned a forward test (HISTORICAL_PASSED / PAPER_TESTING / VALIDATED - calculations/lifecycle.ts). Paper tracking is
+   * never a recommendation: these setups stay WATCH.
+   */
+  const inFocus = (c: { side: Side; strategy: StrategyResult }, evidence?: BacktestEvidence | null) =>
+    permissionFor(cfg, f.profile, c.strategy.id, c.side).paperTradingEnabled || (cfg.researchFocus ?? []).includes(`${f.profile}:${c.strategy.id}:${c.side}`) || evidence?.paperEligible === true;
   /** recommendationEnabled = false: never READY live (still paper tracked when paperTradingEnabled). */
   const notPermitted = (c: { side: Side; strategy: StrategyResult }) => !ctx.researchReplay && !permissionFor(cfg, f.profile, c.strategy.id, c.side).recommendationEnabled;
   if (candidate) {
@@ -302,7 +307,7 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
         // Technically ready - the strategy's historical validation decides (spec §8: a strong setup on a failed
         // configuration must not be READY).
         backtest = ctx.evidence ? ctx.evidence(c.strategy.id, c.side, evidenceContext(c.strategy)) : null;
-        if (!paused && notPermitted(c)) { status = "WATCH"; research = inFocus(c); why("STRATEGY_NOT_PERMITTED", `${c.strategy.id} ${c.side} (${f.profile.toLowerCase()}) is not enabled for recommendations - research / investigation only`); }
+        if (!paused && notPermitted(c)) { status = "WATCH"; research = inFocus(c, backtest); why("STRATEGY_NOT_PERMITTED", `${c.strategy.id} ${c.side} (${f.profile.toLowerCase()}) is not enabled for recommendations - research / investigation only`); }
         else if (paused) { status = "WATCH"; research = true; why("PROFILE_PAUSED", `${f.profile.toLowerCase()} suggestions are paused - this style lost money in past testing; paper tracked only`); }
         else if (!backtest && ctx.researchReplay) { status = "READY"; why("RESEARCH_REPLAY_ONLY", "Unvalidated candidate included for historical research; never an actionable live signal"); }
         else if (!backtest && !cfg.evidenceGate?.enabled) { status = "READY"; why("ALL_CHECKS_PASSED", "All technical and risk checks passed"); }
@@ -311,7 +316,7 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
           check("Historical validation", backtest.passed, backtest.detail);
           if (backtest.passed && backtest.verdict === "VALIDATED") { status = "READY"; why("VALIDATED", backtest.detail); }
           else if (backtest.verdict === "FAILED") { status = "AVOID"; why("NEGATIVE_HISTORICAL_EXPECTANCY", backtest.detail); }
-          else { status = "WATCH"; research = inFocus(c); why("INSUFFICIENT_VALIDATION", backtest.detail); }
+          else { status = "WATCH"; research = inFocus(c, backtest); why("INSUFFICIENT_VALIDATION", backtest.detail); }
         }
       }
     }

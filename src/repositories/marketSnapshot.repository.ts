@@ -4,6 +4,12 @@ import { logger } from "../utils/logger.js";
 import { DatabaseError } from "../utils/errors.js";
 import type { MarketTick } from "../models/market.model.js";
 
+// Raw SQL and time zones: "capturedAt" is `timestamp without time zone` holding UTC (how Prisma writes it), but a
+// Date parameter in $queryRaw arrives as timestamptz, and Postgres compares the two in the *session* time zone. On a
+// server whose time zone isn't UTC (e.g. Asia/Kolkata) every window was shifted by the offset - a 15-minute window
+// came back empty. So each raw window is written as `(${date}::timestamptz AT TIME ZONE 'UTC')`, correct in any
+// session time zone. The ORM (findMany / deleteMany) is unaffected.
+
 /**
  * iv/delta/gamma/theta/vega/rho are @db.Decimal(8, 4) - Postgres rejects the
  * whole insert if any single value's absolute value is >= 10^4. Upstox's
@@ -90,12 +96,12 @@ export async function findOiBaselines(instrumentKeys: string[], sessionStart: Da
       FROM "Instrument" i
       LEFT JOIN LATERAL (
         SELECT m."oi" FROM "MarketSnapshot" m
-        WHERE m."instrumentId" = i."id" AND m."capturedAt" < ${sessionStart} AND m."oi" > 0
+        WHERE m."instrumentId" = i."id" AND m."capturedAt" < (${sessionStart}::timestamptz AT TIME ZONE 'UTC') AND m."oi" > 0
         ORDER BY m."capturedAt" DESC LIMIT 1
       ) prev ON TRUE
       LEFT JOIN LATERAL (
         SELECT m."oi", m."capturedAt" FROM "MarketSnapshot" m
-        WHERE m."instrumentId" = i."id" AND m."capturedAt" >= ${sessionStart} AND m."oi" > 0
+        WHERE m."instrumentId" = i."id" AND m."capturedAt" >= (${sessionStart}::timestamptz AT TIME ZONE 'UTC') AND m."oi" > 0
         ORDER BY m."capturedAt" ASC LIMIT 1
       ) first ON TRUE
       WHERE i."instrumentKey" = ANY(${instrumentKeys}::text[])
@@ -127,7 +133,7 @@ export async function findMinuteSeries(instrumentIds: string[], from: Date, to: 
       SELECT DISTINCT ON (m."instrumentId", date_trunc('minute', m."capturedAt"))
         m."instrumentId", date_trunc('minute', m."capturedAt") AS "minute", m."ltp", m."oi", m."volume"
       FROM "MarketSnapshot" m
-      WHERE m."instrumentId" = ANY(${instrumentIds}::text[]) AND m."capturedAt" >= ${from} AND m."capturedAt" < ${to}
+      WHERE m."instrumentId" = ANY(${instrumentIds}::text[]) AND m."capturedAt" >= (${from}::timestamptz AT TIME ZONE 'UTC') AND m."capturedAt" < (${to}::timestamptz AT TIME ZONE 'UTC')
       ORDER BY m."instrumentId", date_trunc('minute', m."capturedAt"), m."capturedAt" DESC
     `;
     return rows.map((row) => ({
@@ -328,7 +334,7 @@ export async function findMinuteRowsForArchive(instrumentId: string, from: Date,
           m."ltp", m."bid", m."ask", m."bidQty", m."askQty", m."volume", m."oi", m."changeInOi",
           m."iv", m."delta", m."gamma", m."theta", m."vega", m."rho", m."underlyingPrice"
         FROM "MarketSnapshot" m LEFT JOIN "Instrument" i ON i."id" = m."instrumentId"
-        WHERE m."instrumentId" = ${instrumentId} AND m."capturedAt" >= ${from} AND m."capturedAt" < ${to}
+        WHERE m."instrumentId" = ${instrumentId} AND m."capturedAt" >= (${from}::timestamptz AT TIME ZONE 'UTC') AND m."capturedAt" < (${to}::timestamptz AT TIME ZONE 'UTC')
         ORDER BY date_trunc('minute', m."capturedAt"), m."capturedAt" DESC
       ) t ORDER BY t."minute"`;
     return rows.map((row) => ({

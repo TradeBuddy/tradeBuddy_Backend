@@ -2,7 +2,8 @@ import { logger } from "../utils/logger.js";
 import { env } from "../config/env.js";
 import { ConflictError, UnauthorizedError } from "../utils/errors.js";
 import { hashPassword, verifyPassword } from "../utils/password.js";
-import { signAuthToken, decodeAuthToken, verifyAuthToken } from "../utils/jwt.js";
+import { signAuthToken, verifyAuthTokenAllowExpired } from "../utils/jwt.js";
+import { isSessionRevoked } from "./sessionRevocation.js";
 import type { AuthResponse, LoginInput, RegisterInput, UpdatePreferencesInput } from "../models/auth.model.js";
 import type { User } from "@prisma/client";
 import * as userRepository from "../repositories/user.repository.js";
@@ -135,19 +136,16 @@ export async function refreshAuthToken(refreshToken: string): Promise<AuthRespon
   let payload: AuthTokenPayload;
 
   try {
-    // First, try verifying the token; if it's expired, fall back to decoding
-    try {
-      payload = verifyAuthToken(refreshToken);
-    } catch {
-      // Token may be expired; decode it without verification to get the payload
-      payload = decodeAuthToken(refreshToken);
-    }
+    // The signature must be ours; only the expiry is waived (refreshing a session that lapsed). Decoding without
+    // verifying - as this once did - let anyone mint a session for any user id.
+    payload = verifyAuthTokenAllowExpired(refreshToken);
   } catch (error) {
-    logger.error({ error }, "Failed to refresh auth token");
+    logger.warn({ error }, "Refused to refresh an auth token");
     throw new UnauthorizedError("Invalid or expired refresh token");
   }
 
   const { userId } = payload;
+  if (await isSessionRevoked(userId, payload.iat)) throw new UnauthorizedError("Your password was changed - please sign in again");
 
   // Look up the user to ensure they still exist and build the response user
   const user = await userRepository.findById(userId);

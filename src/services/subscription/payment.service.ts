@@ -6,6 +6,7 @@ import * as repo from "../../repositories/subscription.repository.js";
 import * as razorpay from "../../integrations/razorpay/razorpay.client.js";
 import { activatePaidPeriod, forgetAccess, getStatus, quoteFor, type SubscriptionStatusDto } from "./subscription.service.js";
 import { formatInr, type Quote } from "./pricing.js";
+import { durationInWords } from "./periods.js";
 import { istDate, notify } from "./subscriptionNotices.service.js";
 
 /**
@@ -73,13 +74,13 @@ export async function activatePayment(paymentId: string, providerPaymentId: stri
       const quote = payment.quote as unknown as Quote;
       await repo.createRedemption(db, { couponId: payment.couponId, userId: payment.userId, paymentId: payment.id, discountPaise: quote.coupon?.discountPaise ?? 0 });
     }
-    const { period, renewal } = await activatePaidPeriod(db, { userId: payment.userId, plan: payment.plan, paymentId: payment.id, couponId: payment.couponId, amountPaise: payment.amountPaise, now });
-    await repo.audit(db, { userId: payment.userId, action: renewal ? "RENEWED" : "ACTIVATED", details: { paymentId: payment.id, periodId: period.id, amountPaise: payment.amountPaise, providerPaymentId } });
-    return { payment, period, renewal };
+    const { period, renewal, trialCarryMs } = await activatePaidPeriod(db, { userId: payment.userId, plan: payment.plan, paymentId: payment.id, couponId: payment.couponId, amountPaise: payment.amountPaise, now });
+    await repo.audit(db, { userId: payment.userId, action: renewal ? "RENEWED" : "ACTIVATED", details: { paymentId: payment.id, periodId: period.id, amountPaise: payment.amountPaise, providerPaymentId, ...(trialCarryMs > 0 ? { trialCarryOverMs: trialCarryMs } : {}) } });
+    return { payment, period, renewal, trialCarryMs };
   });
   if (!result) return false;
   forgetAccess(result.payment.userId);
-  const { period, renewal } = result;
+  const { period, renewal, trialCarryMs } = result;
   await notify(
     result.payment.userId,
     renewal ? "RENEWED" : "ACTIVATED",
@@ -87,7 +88,7 @@ export async function activatePayment(paymentId: string, providerPaymentId: stri
     renewal ? "Subscription renewed" : "Subscription active",
     renewal
       ? `Thanks! Your ${period.plan.name} renewal starts ${istDate(period.startAt)}, right after your current period, and runs until ${istDate(period.endAt)}.`
-      : `Thanks! Your ${period.plan.name} plan is active until ${istDate(period.endAt)}.`
+      : `Thanks! Your ${period.plan.name} plan is active until ${istDate(period.endAt)}.${trialCarryMs > 0 ? ` That includes the ${durationInWords(trialCarryMs)} left on your free trial.` : ""}`
   );
   return true;
 }
@@ -182,6 +183,8 @@ export interface PaymentDto {
   receiptNumber: string | null;
   failureReason: string | null;
   couponCode: string | null;
+  /** The plan period this payment bought (once paid): when it starts and ends, and its status. */
+  period: { id: string; status: string; startAt: string; endAt: string; cancelledAt: string | null } | null;
 }
 
 export async function listPayments(userId: string): Promise<PaymentDto[]> {
@@ -197,6 +200,17 @@ export async function listPayments(userId: string): Promise<PaymentDto[]> {
     receiptNumber: payment.receiptNumber,
     failureReason: payment.failureReason,
     couponCode: (payment.quote as unknown as Quote | null)?.coupon?.code ?? null,
+    // Checkout makes a placeholder period for every attempt; only a paid one has real dates.
+    period:
+      payment.status === "PAID" && payment.subscription && payment.subscription.status !== "PENDING_PAYMENT"
+        ? {
+            id: payment.subscription.id,
+            status: payment.subscription.status,
+            startAt: payment.subscription.startAt.toISOString(),
+            endAt: payment.subscription.endAt.toISOString(),
+            cancelledAt: payment.subscription.cancelledAt?.toISOString() ?? null,
+          }
+        : null,
   }));
 }
 

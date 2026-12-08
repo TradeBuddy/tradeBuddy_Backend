@@ -19,7 +19,9 @@ import * as tradeAlertService from "./tradeAlert.service.js";
 import { toAlertDto } from "./tradeAlert.service.js";
 import { deliverExternally } from "./alertChannels.service.js";
 import { asAutoPilotUser, findOpportunity } from "./strategy.service.js";
+import { prisma } from "../config/database.js";
 import { autoSignalsNow } from "./autoSignals.service.js";
+import { entryState, executionSplit } from "./signalQuality.js";
 import * as optionChainService from "./optionChain.service.js";
 import { buildLeg, findAtmIndex } from "./strategyLegs.js";
 import { eventAffects } from "./eventScope.js";
@@ -315,6 +317,8 @@ export interface StoredEvaluation {
   lastKnown?: { pnl: number | null; pnlMid: number | null; at: string } | null;
   monitorStatus: MonitorStatus;
   reasons: string[];
+  /** D3: the initial dip is the entry spread - alerts held back meanwhile (signalQuality.spreadGrace). */
+  spreadNote?: string | null;
   pnl: number | null;
   pnlMid: number | null;
   pnlKind: "SIMULATED" | "ESTIMATED" | null;
@@ -997,6 +1001,7 @@ export async function lockOpportunity(userId: string, input: LockTradeInput, lin
   let expiry: string;
   let lots: number;
   let sourceStrategy: string | null = null;
+  let signalOrigin: NonNullable<ReturnType<typeof buildLockSnapshot>["signalOrigin"]> | null = null;
   /** Lock-time notes recorded as data-quality issues on the snapshot (shifted contracts, entry drift, unchecked contracts). */
   const contractNotes: string[] = [];
 
@@ -1085,6 +1090,16 @@ export async function lockOpportunity(userId: string, input: LockTradeInput, lin
         const row = chain.rows.find((r) => r.strike === sig.contract!.strike);
         const leg = row ? buildLeg(row, sig.contract.optionType, "BUY", sig.contract.expiry, undefined, lockedAt.getTime()) : null;
         if (!leg) throw new ConflictError(`${symbol}: no fresh two-sided quote for ${sig.contract.tradingName}`);
+        // B2 / B3: the reference is the price the signal was first shown at (its log row), not today's re-priced card -
+        // a lock above that + the chase allowance, or on a stale quote, is refused.
+        const logged = await prisma.optionsRadarSignal.findFirst({ where: { tradeDate: istDateKey(lockedAt), symbol, experiment: sig.experiment, optionType: sig.contract.optionType, status: "OPEN", hidden: false }, orderBy: { shownAt: "desc" } }).catch(() => null);
+        const signalPrice = logged?.entryPremium ?? sig.contract.premium;
+        const gate = entryState({ signalPrice, liveAsk: leg.ask ?? null, quoteAt: leg.quoteTimestamp ?? null, now: lockedAt.getTime() });
+        if (gate.state !== "SETUP_QUALIFIED") throw new ConflictError(`${gate.detail} (${gate.state}) - nothing was locked`, { reason: gate.state, signalPrice, liveAsk: leg.ask ?? null });
+        signalOrigin = {
+          signalLogId: logged?.id ?? null, experiment: sig.experiment, signalShownAt: logged?.shownAt.toISOString() ?? null, signalPrice,
+          lockPrice: leg.entryPrice ?? leg.ask ?? leg.ltp, lockAsk: leg.ask ?? null, lockBid: leg.bid ?? null, lockQuoteAt: leg.quoteTimestamp ?? null,
+        };
         const single = singleLegPlan(leg, prefs, lockedAt.getTime(), user.traderType ?? null);
         strategyName = input.strategy!;
         sourceStrategy = sig.label || sig.experiment;
@@ -1198,6 +1213,7 @@ export async function lockOpportunity(userId: string, input: LockTradeInput, lin
   const snapshot = buildLockSnapshot(response, opportunity, { riskLevel: user.riskLevel, lockedAt, lots, predictionVersion: ranked?.predictionVersion ?? null });
   snapshot.lockKind = kind;
   snapshot.sourceStrategy = sourceStrategy;
+  if (signalOrigin) snapshot.signalOrigin = signalOrigin;
   snapshot.rulesetVersion = RULESET_VERSION;
   snapshot.settingsAtLock = { riskLevel: user.riskLevel, prefs };
   snapshot.rolledFrom = links.rolledFromId ?? null;
@@ -1364,7 +1380,20 @@ export async function getTradeDetail(userId: string, id: string) {
   const severity = pendingRows.reduce<AlertSeverity | null>((max, row) => (max === null || SEVERITY_ORDER.indexOf(row.severity as AlertSeverity) > SEVERITY_ORDER.indexOf(max) ? (row.severity as AlertSeverity) : max), null);
   const user = await userRepository.findById(userId);
   const closing = (await closingValues([trade])).get(trade.id);
-  return { trade: toTradeDto(trade, { prefs, pending: { count: pendingRows.length, severity }, closing }), alerts: alerts.map(toAlertDto), missingControls: missingControls(trade, prefs, user) };
+  return { trade: toTradeDto(trade, { prefs, pending: { count: pendingRows.length, severity }, closing }), alerts: alerts.map(toAlertDto), missingControls: missingControls(trade, prefs, user), executionSplit: executionSplitOf(trade) };
+}
+
+/**
+ * E1 - a signal lock's P&L from the signal price and from the lock price (per the last exit fill), so delay / spread
+ * loss is separated from the market's move. Null for locks that didn't come from a "What to buy now" signal.
+ */
+export function executionSplitOf(trade: Pick<TrackedTrade, "snapshot" | "exits" | "lots" | "lotSize">) {
+  const origin = (trade.snapshot as unknown as LockSnapshot | null)?.signalOrigin ?? null;
+  if (!origin) return null;
+  const exits = (trade.exits as unknown as ExitRecord[] | null) ?? [];
+  const last = exits[exits.length - 1];
+  const exitPrice = last?.fills?.find((fill) => fill.index === 0)?.price ?? null;
+  return { ...origin, exitPrice, ...executionSplit({ signalPrice: origin.signalPrice, lockPrice: origin.lockPrice, lockBid: origin.lockBid, exitPrice, units: trade.lots * trade.lotSize }) };
 }
 
 /**
@@ -2322,6 +2351,7 @@ function storedEvaluation(result: MonitorResult, quotes: Array<LegQuote | undefi
     marketOpen,
     monitorStatus: result.monitorStatus,
     reasons: result.reasons,
+    spreadNote: result.spreadNote ?? null,
     pnl: result.valuation.pnl,
     pnlMid: result.valuation.pnlMid,
     pnlKind: result.pnlKind,

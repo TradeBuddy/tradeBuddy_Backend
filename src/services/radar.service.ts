@@ -29,6 +29,8 @@ import { isSchemaCurrent } from "./schemaState.js";
 import * as trackedTradeRepository from "../repositories/trackedTrade.repository.js";
 import { STRATEGY_CATALOG, STRATEGY_LABELS, strategyBias } from "./strategyCatalog.js";
 import { assignClusters, selectBestAdvice } from "./advice.service.js";
+import { decayThreshold, edgeGateBlocks, isResearchOnlyStrategy } from "./signalQuality.js";
+import { getProvenStrategies, horizonForTraderType, scopeOf, type ProvenStrategies } from "./strategyEvidence.service.js";
 import { evaluateSafeMode, getSafeModePolicy } from "./safeMode.service.js";
 import * as modelHealthService from "./modelHealth.service.js";
 import * as marketService from "./market.service.js";
@@ -105,8 +107,11 @@ interface PreviousOppState {
   statusSince: number;
 }
 
-/** Share of the version's expected move already travelled in its direction at which it's DECAYING (Part 16). */
-export const DECAY_THRESHOLD = 0.7;
+/**
+ * Share of the version's expected move already travelled in its direction at which it's DECAYING (Part 16). B4
+ * (signalQuality): earlier than the original 0.7 - SQ_DECAY_THRESHOLD, default 0.5; SQ_EARLY_DECAY_ENABLED=false = 0.7.
+ */
+export const DECAY_THRESHOLD = decayThreshold();
 
 /** Keep minor watch/score fluctuations in history; notify when an actionable setup or its risk changes. */
 export function shouldAlertStateChange(previous: OpportunityLifecycleStatus, next: OpportunityLifecycleStatus, scoreDelta: number): boolean {
@@ -1309,7 +1314,48 @@ export async function getRadarSummary(userId?: string, options: { maxAgeMs?: num
  * Anything that can't be verified (no user, portfolio unavailable) passes
  * through unchanged.
  */
+/**
+ * What a user may act on (signalQuality B5 / C1), on top of everything else the list applies:
+ *  - C1: a multi-leg strategy is research / advanced only - never READY to buy (status WATCH, surface RESEARCH);
+ *  - B5: a single-leg setup is READY only with a proven backtest EDGE verdict for its strategy at the viewer's hold
+ *    (the bar Auto-Pilot already uses); otherwise it waits at WATCH with the reason.
+ * Applied to the user-facing list only - Auto-Pilot's own scan is unchanged. Pure.
+ */
+export function applyBuySurfaceRules(opps: RankedOpportunityDto[], proven: ProvenStrategies | null): RankedOpportunityDto[] {
+  return opps.map((opp) => {
+    const buyable = opp.status === "READY" || opp.recommendationState === "QUALIFIED" || opp.recommendationState === "WAIT_CONFIRMATION";
+    const demote = (why: string): RankedOpportunityDto => ({
+      ...opp,
+      status: opp.status === "READY" ? "WATCH" : opp.status,
+      recommendationState: opp.recommendationState === "QUALIFIED" || opp.recommendationState === "WAIT_CONFIRMATION" ? "WATCH" : opp.recommendationState,
+      heldBack: [...(opp.heldBack ?? []), why],
+    });
+    if (isResearchOnlyStrategy(opp.legs)) {
+      const out = buyable ? demote("Multi-leg strategy - shown for research / advanced study only, not as a trade to take") : { ...opp };
+      return { ...out, surface: "RESEARCH" as const };
+    }
+    if (buyable && edgeGateBlocks(opp.strategy, proven ? proven[scopeOf(opp.underlyingSymbol)] : null)) {
+      return { ...demote("No proven profit after costs for this strategy in backtests (no EDGE verdict) - waiting, not a trade to take"), surface: "BUY" as const };
+    }
+    return { ...opp, surface: "BUY" as const };
+  });
+}
+
 export async function personalizeSummary(summary: RadarSummaryDto, userId: string, options: { ownScan?: boolean } = {}): Promise<RadarSummaryDto> {
+  const out = await personalizeSummaryCore(summary, userId, options);
+  if (out.topOpportunities.length === 0) return out;
+  try {
+    const user = await userRepository.findById(userId);
+    const proven = await getProvenStrategies(horizonForTraderType(user?.traderType ?? null)).catch(() => null);
+    const listed = applyBuySurfaceRules(out.topOpportunities, proven);
+    return { ...out, topOpportunities: listed, bestAdvice: selectBestAdvice(assignClusters(listed)) };
+  } catch (err) {
+    logger.debug({ err, userId }, "Could not apply buy-surface rules");
+    return out;
+  }
+}
+
+async function personalizeSummaryCore(summary: RadarSummaryDto, userId: string, options: { ownScan?: boolean } = {}): Promise<RadarSummaryDto> {
   if (summary.topOpportunities.length === 0) return summary;
   try {
     const user = await userRepository.findById(userId);

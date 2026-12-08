@@ -1,3 +1,4 @@
+import { entrySpreadCost, spreadGrace } from "./signalQuality.js";
 import type { ExitPlanDto } from "./strategyGates.js";
 import type { MarketStateDto } from "./marketState.service.js";
 import type { OpportunityResponseDto, ScoredOpportunityDto, StrategyLegDto, StrategyType } from "../models/strategy.model.js";
@@ -347,6 +348,11 @@ export interface LockSnapshot {
   lockKind?: LockKind;
   /** For a single-leg lock: the strategy the leg came from. */
   sourceStrategy?: string | null;
+  /**
+   * E1 - for a lock of a "What to buy now" signal: the price when the signal was shown and the market at the lock, so
+   * the loss from delay / spread can be split from the market's move (signalQuality.executionSplit).
+   */
+  signalOrigin?: { signalLogId: string | null; experiment: string; signalShownAt: string | null; signalPrice: number; lockPrice: number; lockAsk: number | null; lockBid: number | null; lockQuoteAt: string | null } | null;
   /** The opportunity grade at lock (High / Medium / Low with its factors). */
   grade?: ScoredOpportunityDto["grade"] | null;
 }
@@ -1153,6 +1159,8 @@ export interface ExpiryOutcome {
 export interface MonitorResult {
   monitorStatus: MonitorStatus;
   reasons: string[];
+  /** D3: shown while the only loss is the bid-ask spread paid at entry (alerts held back meanwhile). */
+  spreadNote?: string | null;
   valuation: Valuation;
   /** Which P&L this is - SIMULATED for an idea, ESTIMATED for an entered position; null when not calculable or not reliable. */
   pnlKind: "SIMULATED" | "ESTIMATED" | null;
@@ -1421,6 +1429,7 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
     ? viewLabel(pred.direction, sameWayAsLean(pred.direction) && ((confidenceThen !== null && confidenceNow !== null && confidenceThen - confidenceNow >= prefs.confidenceDropPoints / 2) || pred.directionConfidence < MIN_REVERSAL_CONFIDENCE))
     : "No fresh prediction";
   const entered = trade.tradeState === "ENTERED";
+  let spreadNote: string | null = null;
   const remainingLots = Math.max(0, trade.lots - trade.exitedLots);
   const units = remainingLots * trade.lotSize;
   const entries = entryPrices(trade.legs, trade.entryFills);
@@ -1910,8 +1919,12 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
       pushAlert("USER_RISK_LIMIT", severityFor(entered, "HIGH", "CRITICAL"), `${trade.underlyingSymbol} ${strategyLabel}: your max acceptable loss reached`, `The ${pnlWord} P&L is ${inr(pnl)}, at or beyond the ${inr(-userLimit!)} you set as your maximum acceptable loss.`, reasons.slice(-1), entered ? "Review the position now." : "This idea has reached your loss limit.");
     }
 
+    // D3: right after the lock the position is marked at the bid, so it shows the spread paid as a loss. While the loss
+    // is no more than that entry spread, the risk-limit and approaching alerts wait (a loss beyond it alerts as usual).
+    const grace = entered ? spreadGrace({ pnl, entrySpreadCost: entrySpreadCost(trade.legs.filter((leg) => leg.action === "BUY"), units) }) : { active: false, note: null };
+    if (grace.note) spreadNote = grace.note;
     // Stop / risk limit.
-    const stopHit = stop < 0 && pnl <= stop;
+    const stopHit = !grace.active && stop < 0 && pnl <= stop;
     if (stopHit) {
       reasons.push(`Risk limit hit: ${pnlWord} P&L ${inr(pnl)} <= ${inr(stop)}`);
       conditions.add("STOP_HIT");
@@ -1922,7 +1935,7 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
 
     // Approaching the risk limit / max loss.
     const lossAlert = trade.rules?.lossAlertPnl ?? round2(stop * 0.75);
-    const approaching = !stopHit && lossAlert < 0 && pnl <= lossAlert;
+    const approaching = !grace.active && !stopHit && lossAlert < 0 && pnl <= lossAlert;
     if (approaching) {
       reasons.push(`${pnlWord} P&L ${inr(pnl)} is past ${Math.round((lossAlert / stop) * 100)}% of the risk limit (${inr(stop)})`);
       conditions.add("LOSS_APPROACHING");
@@ -2723,6 +2736,7 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
   return {
     monitorStatus,
     reasons,
+    spreadNote,
     valuation,
     pnlKind: pnl !== null ? (entered ? "ESTIMATED" : "SIMULATED") : null,
     reliable,

@@ -11,6 +11,14 @@ export const loginSchema = z.object({
   password: z.string().min(1),
 });
 
+const newPassword = z.string().min(8, "Password must be at least 8 characters").max(200);
+const resetToken = z.string().min(20).max(200);
+
+export const forgotPasswordSchema = z.object({ email: z.string().trim().email() });
+export const resetCheckSchema = z.object({ token: resetToken });
+export const resetPasswordSchema = z.object({ token: resetToken, password: newPassword });
+export const changePasswordSchema = z.object({ currentPassword: z.string().min(1).max(200), newPassword });
+
 export const strategyTypes = [
   "LONG_CALL",
   "LONG_PUT",

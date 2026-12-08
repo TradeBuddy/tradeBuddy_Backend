@@ -122,3 +122,13 @@ export async function patchTradeAlertPrefs(id: string, patch: Record<string, unk
     throw new DatabaseError("Failed to update alert preferences");
   }
 }
+
+/** Sets a new password hash and records when it changed (older sessions are refused from then on). */
+export async function setPassword(id: string, passwordHash: string, changedAt: Date): Promise<User> {
+  try {
+    return await prisma.user.update({ where: { id }, data: { passwordHash, passwordChangedAt: changedAt } });
+  } catch (error) {
+    logger.error({ error, id }, "Failed to set password");
+    throw new DatabaseError("Failed to update password");
+  }
+}

@@ -1,4 +1,5 @@
 import { verifyAuthToken } from "../utils/jwt.js";
+import { isSessionRevokedCached } from "../services/sessionRevocation.js";
 
 /**
  * Browsers can't set an Authorization header on a websocket handshake, so the
@@ -13,7 +14,8 @@ export function authenticateUpgrade(url: URL): string | null {
   }
 
   try {
-    return verifyAuthToken(token).userId;
+    const payload = verifyAuthToken(token);
+    return isSessionRevokedCached(payload.userId, payload.iat) ? null : payload.userId;
   } catch {
     return null;
   }
@@ -25,6 +27,7 @@ export function upgradeIdentity(url: URL): { userId: string; role: string } | nu
   if (!token) return null;
   try {
     const payload = verifyAuthToken(token);
+    if (isSessionRevokedCached(payload.userId, payload.iat)) return null;
     return { userId: payload.userId, role: payload.role ?? "USER" };
   } catch {
     return null;

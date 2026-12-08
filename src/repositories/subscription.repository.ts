@@ -100,7 +100,7 @@ export function countPaidPayments(db: Db, userId: string) {
   return db.paymentTransaction.count({ where: { userId, status: "PAID", amountPaise: { gt: 0 } } });
 }
 export function listUserPayments(db: Db, userId: string) {
-  return db.paymentTransaction.findMany({ where: { userId }, include: { plan: true }, orderBy: { createdAt: "desc" }, take: 100 });
+  return db.paymentTransaction.findMany({ where: { userId }, include: { plan: true, subscription: true }, orderBy: { createdAt: "desc" }, take: 100 });
 }
 export function listPayments(db: Db, filter: { status?: "CREATED" | "PAID" | "FAILED"; q?: string; take: number; skip: number }) {
   const where: Prisma.PaymentTransactionWhereInput = {
@@ -146,6 +146,9 @@ export function createRedemption(db: Db, data: Prisma.CouponRedemptionUncheckedC
 }
 export function listRedemptions(db: Db, couponId: string) {
   return db.couponRedemption.findMany({ where: { couponId }, include: { user: { select: { email: true } } }, orderBy: { createdAt: "desc" }, take: 200 });
+}
+export function findOffer(db: Db, id: string) {
+  return db.promotionalOffer.findUnique({ where: { id } });
 }
 export function listOffers(db: Db) {
   return db.promotionalOffer.findMany({ orderBy: { startsAt: "desc" } });

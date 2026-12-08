@@ -2,7 +2,7 @@ import { env } from "../../config/env.js";
 import { logger } from "../../utils/logger.js";
 import { BadRequestError, ConflictError, NotFoundError } from "../../utils/errors.js";
 import * as repo from "../../repositories/subscription.repository.js";
-import { ALL_FEATURES, accessEndsAt, addDays, currentPeriod, daysLeft, hasUsedTrial, nextPaidStart, upcomingPeriods, type FeatureKey, type PeriodLike } from "./periods.js";
+import { ALL_FEATURES, accessEndsAt, addDays, currentPeriod, daysLeft, hasUsedTrial, nextPaidStart, trialCarryOverMs, upcomingPeriods, type FeatureKey, type PeriodLike } from "./periods.js";
 import { bestOffer, couponProblem, priceQuote, type CouponInput, type OfferInput, type Quote } from "./pricing.js";
 import { istDate, notify } from "./subscriptionNotices.service.js";
 
@@ -180,21 +180,23 @@ export async function quoteFor(userId: string, planId: string, couponCode: strin
 
 /**
  * Turns a verified payment into access, inside the caller's transaction. A renewal starts where the paid access
- * already bought ends (never overlapping); buying during a free trial ends the trial now.
+ * already bought ends (never overlapping). Buying during a free trial ends the trial now and adds its unused time to
+ * the end of the paid period (7 trial days left + a 30-day plan = 37 days), so buying early never costs trial days.
  */
 export async function activatePaidPeriod(db: repo.Db, input: { userId: string; plan: PlanRow; paymentId: string; couponId: string | null; amountPaise: number; now: Date }) {
   const periods = await repo.findPeriods(db, input.userId);
   const like = periods as unknown as PeriodLike[];
+  const startAt = nextPaidStart(like, input.now);
+  const trialCarryMs = trialCarryOverMs(like, input.now, startAt);
   for (const period of periods) {
     if (period.status === "TRIAL" && period.endAt > input.now) await repo.updatePeriod(db, period.id, { endAt: input.now, status: "EXPIRED" });
   }
-  const startAt = nextPaidStart(like, input.now);
   const renewal = startAt > input.now;
-  const endAt = addDays(startAt, input.plan.durationDays);
+  const endAt = new Date(addDays(startAt, input.plan.durationDays).getTime() + trialCarryMs);
   const pending = await repo.findPeriodByPayment(db, input.paymentId);
   const data = { status: "ACTIVE" as const, source: "PURCHASE" as const, startAt, endAt, planId: input.plan.id, couponId: input.couponId, amountPaise: input.amountPaise, renewalReminders: true, cancelledAt: null, cancelReason: null };
   const period = pending ? await repo.updatePeriod(db, pending.id, data) : await repo.createPeriod(db, { userId: input.userId, paymentId: input.paymentId, ...data });
-  return { period, renewal };
+  return { period, renewal, trialCarryMs };
 }
 
 // --- cancellation ----------------------------------------------------------------------------------------------------

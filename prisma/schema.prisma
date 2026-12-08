@@ -130,6 +130,8 @@ model User {
   id           String   @id @default(cuid())
   email        String   @unique
   passwordHash String
+  /// When the password last changed (reset or change). Sessions issued before this are refused - see sessionRevocation.ts.
+  passwordChangedAt DateTime?
   name         String?
   role         Role     @default(USER)
   createdAt    DateTime @default(now())
@@ -194,6 +196,20 @@ model User {
   subscriptionNotices SubscriptionNotification[]
   futuresRadarWatches       FuturesRadarWatch[]
   futuresRadarNotifications FuturesRadarNotification[]
+  passwordResetTokens       PasswordResetToken[]
+}
+
+/// A "forgot password" link. Only the SHA-256 of the token is stored; the token itself is only ever in the email.
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
 }
 
 // Economic events synchronized from a calendar provider, with manual admin
@@ -1643,37 +1659,50 @@ model FuturesRadarNotification {
 /// Options Radar "What to buy now" signals as shown to users, followed with real option prices and the signal's own
 /// exits (1 lot, after charges) - the Radar's own record, independent of any user's trades or the auto-pilot.
 model OptionsRadarSignal {
-  id             String    @id @default(cuid())
+  id                      String    @id @default(cuid())
   /// date|symbol|experiment|slot - one signal per checkpoint / day / indicator entry.
-  signalKey      String    @unique
-  tradeDate      String
-  symbol         String
-  experiment     String
-  optionType     String
-  instrumentKey  String
-  contractLabel  String
-  strike         Float
-  expiry         String
-  lotSize        Int
-  shownAt        DateTime
-  entryPremium   Float
-  indexAtEntry   Float?
-  indexStop      Float?
-  targetPremium  Float?
-  stopPremium    Float?
-  verdict        String?
-  rewardRisk     Float?
-  status         String    @default("OPEN")
-  lastPremium    Float?
-  lastPremiumAt  DateTime?
-  peakPremium    Float?
-  exitPremium    Float?
-  exitAt         DateTime?
-  exitReason     String?
-  netPnl         Float?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  signalKey               String    @unique
+  tradeDate               String
+  symbol                  String
+  experiment              String
+  optionType              String
+  instrumentKey           String
+  contractLabel           String
+  strike                  Float
+  expiry                  String
+  lotSize                 Int
+  shownAt                 DateTime
+  entryPremium            Float
+  indexAtEntry            Float?
+  indexStop               Float?
+  targetPremium           Float?
+  stopPremium             Float?
+  verdict                 String?
+  rewardRisk              Float?
+  status                  String    @default("OPEN")
+  lastPremium             Float?
+  lastPremiumAt           DateTime?
+  peakPremium             Float?
+  exitPremium             Float?
+  exitAt                  DateTime?
+  exitReason              String?
+  netPnl                  Float?
+  /// Signal-quality log (E2): true = a rule kept this signal off the screen; it is still followed for comparison.
+  hidden                  Boolean   @default(false)
+  /// The rule's reason code (signalQuality.HiddenReason) when hidden.
+  hiddenReason            String?
+  /// The option's bid / ask when the signal was first shown (spread at signal time, for tuning the spread gate).
+  bidAtEntry              Float?
+  askAtEntry              Float?
+  /// A3: the prediction engine's reading at logging time ("NONE" = no fresh reading; null = logged before this was kept).
+  predictionDirection     String?
+  predictionConfidence    Float?
+  predictionProbabilityUp Float?
+  predictionAt            DateTime?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
 
   @@index([tradeDate, symbol, experiment])
   @@index([status])
+  @@index([hidden])
 }

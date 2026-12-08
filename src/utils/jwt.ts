@@ -6,6 +6,8 @@ export interface AuthTokenPayload {
   userId: string;
   email: string;
   role?: "USER" | "ADMIN";
+  /** Issued-at, seconds - set by jsonwebtoken on every token we sign. */
+  iat?: number;
 }
 
 /**
@@ -30,7 +32,19 @@ export function verifyAuthToken(token: string): AuthTokenPayload {
 }
 
 /**
- * Decodes a JWT token without verification.
+ * Verifies a token's signature but accepts it after it expired - for refreshing a session that lapsed. Unlike
+ * decodeAuthToken, a token we didn't sign (forged, or "alg: none") is refused.
+ */
+export function verifyAuthTokenAllowExpired(token: string): AuthTokenPayload {
+  try {
+    return jwt.verify(token, env.jwt.secret, { ignoreExpiration: true }) as AuthTokenPayload;
+  } catch {
+    throw new UnauthorizedError("Invalid token");
+  }
+}
+
+/**
+ * Decodes a JWT token without verification. Never use it to decide who a caller is: anyone can write a payload.
  * Useful for refresh flows where the token may be expired
  * but we still need the payload to identify the user.
  */

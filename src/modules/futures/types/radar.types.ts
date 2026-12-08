@@ -17,7 +17,8 @@ export type ReasonCode =
   | "LOW_LIQUIDITY" | "POOR_RISK_REWARD" | "EVENT_RISK" | "EXPIRY_RISK" | "NEGATIVE_HISTORICAL_EXPECTANCY"
   | "INSUFFICIENT_VALIDATION" | "VALIDATED" | "ALL_CHECKS_PASSED" | "RESEARCH_REPLAY_ONLY" | "MARGIN_NOT_CHECKED" | "EXPIRY_UNKNOWN"
   | "MARKET_SESSION_CLOSED" | "INTRADAY_CUTOFF" | "ENTRY_CUTOFF" | "AWAITING_CONFIRMATION" | "RISK_KILL_SWITCH" | "INVALID_CONTRACT" | "NEUTRAL_BIAS"
-  | "AGAINST_MARKET_TREND" | "PROFILE_PAUSED" | "EVENT_IN_HOLDING_WINDOW" | "VIX_RISING" | "STRATEGY_NOT_PERMITTED";
+  | "AGAINST_MARKET_TREND" | "PROFILE_PAUSED" | "EVENT_IN_HOLDING_WINDOW" | "VIX_RISING" | "STRATEGY_NOT_PERMITTED"
+  | "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL";
 
 export interface Classification {
   direction: Direction;
@@ -325,6 +326,11 @@ export interface FuturesPrediction {
   eligibility?: Eligibility;
   /** READY only, per user (Phase 11): where the price sits in the entry zone, or INSUFFICIENT_CAPITAL. Null otherwise. */
   entryTiming?: EntryTiming | null;
+  /**
+   * Per user (signalQuality C2-C4): whether this may be shown as a trade to take. allowed=false keeps it as research
+   * (never READY) with the reasons: recommendations off, SELL off, or INSUFFICIENT_CAPITAL with the minimum capital.
+   */
+  buyGate?: { allowed: boolean; reasons: Array<{ code: "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL"; message: string }>; minimumCapital: number | null } | null;
   /** The candidate strategy's validation record for any status (READY uses `backtest` as the gate). */
   validationEvidence?: BacktestEvidence | null;
   /** Spec §18 separate risk assessments (set per request). */

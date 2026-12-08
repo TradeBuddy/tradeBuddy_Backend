@@ -1,9 +1,13 @@
 import type { NextFunction, Request, Response } from "express";
 import type { AuthenticatedRequest } from "../types/common.types.js";
 import { sendSuccess } from "../utils/api-response.js";
-import { UnauthorizedError } from "../utils/errors.js";
+import { AppError, UnauthorizedError } from "../utils/errors.js";
+import { env } from "../config/env.js";
+import { mailConfigured } from "../services/mail.service.js";
 import type { LoginInput, RegisterInput, UpdatePreferencesInput } from "../models/auth.model.js";
 import * as authService from "../services/auth.service.js";
+import * as passwordReset from "../services/passwordReset.service.js";
+import { logger } from "../utils/logger.js";
 
 export async function register(req: Request, res: Response, next: NextFunction) {
   try {
@@ -69,6 +73,48 @@ export async function refresh(req: Request, res: Response, next: NextFunction) {
     const result = await authService.refreshAuthToken(refreshToken);
 
     return sendSuccess(res, result, "Token refreshed successfully");
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
+
+/** Always the same answer, and quickly: the lookup and email happen after responding, so timing can't tell who is registered. */
+export function forgotPassword(req: Request, res: Response, next: NextFunction) {
+  // Without email there is nothing to send. Saying so is the same for every address, so it gives nobody away.
+  if (env.isProduction && !mailConfigured()) {
+    next(new AppError("Password reset by email isn't available right now. Please contact support.", 503, "MAIL_NOT_CONFIGURED"));
+    return;
+  }
+  const { email } = req.body as { email: string };
+  void passwordReset.requestPasswordReset(email).catch((error) => logger.error({ error }, "Password reset request failed"));
+  return sendSuccess(res, null, passwordReset.FORGOT_PASSWORD_MESSAGE, 202);
+}
+
+export async function checkResetToken(req: Request, res: Response, next: NextFunction) {
+  try {
+    return sendSuccess(res, await passwordReset.checkResetToken((req.body as { token: string }).token), "Reset link checked");
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
+
+export async function resetPassword(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { token, password } = req.body as { token: string; password: string };
+    await passwordReset.resetPassword(token, password);
+    return sendSuccess(res, null, "Your password has been reset. Sign in with the new password.");
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
+
+export async function changePassword(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const { currentPassword, newPassword } = req.body as { currentPassword: string; newPassword: string };
+    return sendSuccess(res, await passwordReset.changePassword(req.user!.userId, currentPassword, newPassword), "Password changed");
   } catch (error) {
     next(error);
     return;

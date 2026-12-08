@@ -29,6 +29,15 @@ export const env = {
   // which matches no frontend route and bounced the user to /login.
   frontendUrl: optionalEnv("FRONTEND_URL", "http://localhost:5173").replace(/\/+$/, ""),
 
+  // Outgoing email (password reset links). SMTP_URL is any SMTP server, e.g.
+  // smtps://user:app-password@smtp.gmail.com:465 or smtp://user:pass@email-smtp.ap-south-1.amazonaws.com:587.
+  // Unset: in development the email is written to the server log instead; in production it can't be sent.
+  mail: {
+    smtpUrl: optionalEnv("SMTP_URL", ""),
+    /** Sender, e.g. "TradeBuddy <no-reply@yourdomain.com>". Blank = the SMTP login (when it is an address). */
+    from: optionalEnv("MAIL_FROM", ""),
+  },
+
   // Browser origins allowed to call the API: the production site, FRONTEND_URL, local dev, plus any in
   // CORS_ORIGINS (comma-separated). Trailing slashes are dropped - a browser's Origin header never has one.
   corsOrigins: [
@@ -163,6 +172,57 @@ export const env = {
   },
 
   /**
+   * Signal-quality rules (services/signalQuality.ts): show users only the signals the research supports. Every rule
+   * has an on/off switch (SQ_*_ENABLED, "false" = the old behaviour) and its thresholds here - never hard-coded.
+   * The research these came from used MODEL option prices (Black-Scholes); the Radar's own signal log (real quotes)
+   * is the forward check, and the thresholds are to be re-tuned on it only with a holdout period kept back.
+   */
+  signalQuality: {
+    // A1 - Gap fade: calls only (puts: 29% win, PF 1.42, range of the average trade includes 0).
+    gapFadeCallsOnly: optionalEnv("SQ_GAP_FADE_CALLS_ONLY_ENABLED", "true") === "true",
+    // A2 - Midday momentum: puts always; calls only when today's verdict is STRONG (reward : risk >= this).
+    momentumCallsStrongOnly: optionalEnv("SQ_MOMENTUM_CALLS_STRONG_ONLY_ENABLED", "true") === "true",
+    momentumCallMinRewardRisk: Number(optionalEnv("SQ_MOMENTUM_CALL_MIN_RR", "2")),
+    // A3 - Indicator mode: only when the prediction engine agrees (CE = UP, PE = DOWN), reading at most this old.
+    indicatorRequiresPrediction: optionalEnv("SQ_INDICATOR_REQUIRES_PREDICTION_ENABLED", "true") === "true",
+    indicatorPredictionMaxAgeSec: Number(optionalEnv("SQ_INDICATOR_PREDICTION_MAX_AGE_SEC", "900")),
+    // A4 - Gap fade off (not just a warning) on a day with an India HIGH-impact event in the session.
+    gapFadeBlockOnEventDays: optionalEnv("SQ_GAP_FADE_BLOCK_EVENT_DAYS_ENABLED", "true") === "true",
+    // A5 - One signal only: the best now (verdict, then reward : risk, then evidence); never two at once.
+    oneSignalOnly: optionalEnv("SQ_ONE_SIGNAL_ONLY_ENABLED", "true") === "true",
+    // A5 narrow alternative - no second index bet on the same direction (a NIFTY put and a SENSEX put together) while
+    // the first is shown or still open in the signal log. Off by default (2026-12-07 backtest study).
+    noDuplicateIndexBet: optionalEnv("SQ_NO_DUPLICATE_INDEX_BET_ENABLED", "false") === "true",
+    // B1 - Hide when the option's spread (ask - bid) / ask is above this % (was a fixed 4%).
+    spreadGate: optionalEnv("SQ_SPREAD_GATE_ENABLED", "true") === "true",
+    spreadMaxPercent: Number(optionalEnv("SQ_SPREAD_MAX_PERCENT", "2")),
+    // B2 - Live ask above the signal price + this % = PRICE MOVED: setup no longer valid, can't be locked.
+    chaseGate: optionalEnv("SQ_CHASE_GATE_ENABLED", "true") === "true",
+    maxChasePercent: Number(optionalEnv("SQ_MAX_CHASE_PERCENT", "3")),
+    // B3 - A ready signal whose price is older than this = STALE: can't be locked until it refreshes.
+    freshnessGate: optionalEnv("SQ_FRESHNESS_GATE_ENABLED", "true") === "true",
+    readyMaxAgeSec: Number(optionalEnv("SQ_READY_MAX_AGE_SEC", "60")),
+    // B4 - Radar setups are DECAYING once this share of the expected move is travelled (was 0.7; off = 0.7).
+    earlyDecay: optionalEnv("SQ_EARLY_DECAY_ENABLED", "true") === "true",
+    decayThreshold: Number(optionalEnv("SQ_DECAY_THRESHOLD", "0.5")),
+    // B5 - Radar READY also needs a proven backtest EDGE verdict for the strategy (as Auto-Pilot requires).
+    radarRequiresEdge: optionalEnv("SQ_RADAR_REQUIRES_EDGE_ENABLED", "true") === "true",
+    // B6 - existing guards, now configurable: cheapest premium shown, index tick age.
+    minPremium: Number(optionalEnv("SQ_MIN_PREMIUM", "20")),
+    maxTickAgeSec: Number(optionalEnv("SQ_MAX_TICK_AGE_SEC", "120")),
+    // C1 - Multi-leg Radar strategies: research / advanced only (no buy action).
+    multiLegResearchOnly: optionalEnv("SQ_MULTI_LEG_RESEARCH_ONLY_ENABLED", "true") === "true",
+    // C2 / C3 / C4 - Futures: no recommendations at all; no SELL; INSUFFICIENT_CAPITAL below the minimum capital.
+    futuresHideRecommendations: optionalEnv("SQ_FUTURES_HIDE_RECOMMENDATIONS_ENABLED", "true") === "true",
+    futuresHideSell: optionalEnv("SQ_FUTURES_HIDE_SELL_ENABLED", "true") === "true",
+    futuresCapitalGate: optionalEnv("SQ_FUTURES_CAPITAL_GATE_ENABLED", "true") === "true",
+    // D3 - After a lock, no red / exit alerts while the loss is only the entry spread (ask - bid at lock).
+    spreadGraceAlerts: optionalEnv("SQ_SPREAD_GRACE_ALERTS_ENABLED", "true") === "true",
+    // E2 - Record signals a rule hid (with the reason) and follow them like shown ones, to compare outcomes.
+    logHiddenSignals: optionalEnv("SQ_LOG_HIDDEN_SIGNALS_ENABLED", "true") === "true",
+  },
+
+  /**
    * Paper auto-pilot (§4/§7 PAPER mode only - never places broker orders).
    * Master kill switch: OFF unless AUTO_PILOT_ENABLED=true, so the worker never
    * runs and no account is touched until it is explicitly turned on. Even then it
@@ -196,10 +256,13 @@ export const env = {
     /**
      * GAP_FADE paper experiment (autoPilot.gapFadeSignal): trader types it runs for (empty = off) and the indices it
      * trades. A year of 5-minute data (Nov 2025 - Oct 2026) had it profitable in both halves on NIFTY, BANKNIFTY and
-     * SENSEX (t 0.8 / 1.0 / 1.4) - consistent, not yet proven on any one index.
+     * SENSEX (t 0.8 / 1.0 / 1.4) - consistent, not yet proven on any one index. BANKNIFTY is left out of the default
+     * (A6, 7 Dec 2026) to match momentum / indicator and the Radar: it has monthly expiries only, so the "next expiry"
+     * ATM option is a different, slower contract than the weekly one the NIFTY / SENSEX numbers describe, and the
+     * Radar's published record is NIFTY + SENSEX only. Add it back with AUTO_PILOT_GAP_FADE_SYMBOLS if wanted.
      */
     gapFadeTraderTypes: optionalEnv("AUTO_PILOT_GAP_FADE_TRADER_TYPES", "INTRADAY_TRADER,OPTIONS_TRADER").split(",").map((s) => s.trim()).filter(Boolean),
-    gapFadeSymbols: optionalEnv("AUTO_PILOT_GAP_FADE_SYMBOLS", "NIFTY,BANKNIFTY,SENSEX").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
+    gapFadeSymbols: optionalEnv("AUTO_PILOT_GAP_FADE_SYMBOLS", "NIFTY,SENSEX").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
     /**
      * MIDDAY_MOMENTUM paper experiment (autoPilot.middayMomentumSignal): trader types it runs for (empty = off) and the
      * indices it trades. 517 sessions of 5-minute data (Oct 2024 - Oct 2026): NIFTY t 1.87, SENSEX t 1.90, positive

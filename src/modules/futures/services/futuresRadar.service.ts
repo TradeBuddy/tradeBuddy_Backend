@@ -25,6 +25,7 @@ import { flatten, sessionAllows, summarizeSignals } from "./futuresSignal.servic
 import { dataStatusOf, sessionStatus } from "./futuresSession.service.js";
 import { recountReadiness } from "../strategies/engine.js";
 import type { ContractInfo, Eligibility, EntryTiming } from "../types/radar.types.js";
+import { futuresBuyGate } from "../../../services/signalQuality.js";
 import { sectorOf } from "../../../services/sector.service.js";
 import { sessionFor } from "../../../services/exchangeCalendar.js";
 import { isIndianMarketOpen, getSessionPhase } from "../../../utils/marketHours.js";
@@ -535,7 +536,13 @@ export async function getRadar(userId: string, query: RadarQuery = {}) {
         { key: "capital", label: "Margin and risk limits (your capital)", group: "CAPITAL" as const, passed: eligibility.status === "BLOCKED" && out.signal !== FuturesSignal.NO_TRADE ? false : eligibility.status === "NOT_ASSESSED" && !capital ? null : eligibility.riskLots !== null ? eligibility.riskLots >= 1 : null, detail: eligibility.reasons[eligibility.reasons.length - 1] ?? "" },
       ];
       const readiness = out.readiness ? recountReadiness({ ...out.readiness, items: [...out.readiness.items.filter((i) => i.key !== "duplicate" && i.key !== "capital"), ...extra] }) : out.readiness;
-      const withAll = { ...out, readiness, eligibility, entryTiming: entryTimingOf(out, eligibility) };
+      // C2-C4: nothing on the Futures radar is offered as a trade while no strategy is validated; SELL never; and not
+      // below the capital one lot needs. A READY setup stays visible for research as WATCH with the reasons.
+      const buyGate = out.classification.direction === "NEUTRAL" ? null : futuresBuyGate({ side: out.classification.direction, riskPerLot: eligibility.riskPerLot, riskPct: cfg.risk.riskPerTradePct, capital });
+      const gated = buyGate && !buyGate.allowed && out.classification.status === "READY"
+        ? { ...out, classification: { ...out.classification, status: "WATCH" as const, reasonCodes: [...out.classification.reasonCodes, ...buyGate.reasons.map((r) => r.code)], reasons: [...out.classification.reasons, ...buyGate.reasons] } }
+        : out;
+      const withAll = { ...gated, readiness, eligibility, buyGate, entryTiming: entryTimingOf(gated, eligibility) };
       return { ...withAll, rank: rankOf(withAll, cfg) };
     });
   const items = all

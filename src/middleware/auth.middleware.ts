@@ -3,12 +3,16 @@ import type { AuthenticatedRequest } from "../types/common.types.js";
 import { verifyAuthToken } from "../utils/jwt.js";
 import { UnauthorizedError } from "../utils/errors.js";
 import { touch } from "../services/activity.service.js";
+import { isSessionRevoked } from "../services/sessionRevocation.js";
 
-export function authMiddleware(
+/** Shown when a session predates a password change (reset or change) - the panel sends the user to sign in again. */
+export const SESSION_REVOKED_MESSAGE = "Your password was changed - please sign in again";
+
+export async function authMiddleware(
   req: AuthenticatedRequest,
   _res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
   try {
     const authHeader = req.headers.authorization;
 
@@ -18,6 +22,7 @@ export function authMiddleware(
 
     const token = authHeader.slice("Bearer ".length);
     const payload = verifyAuthToken(token);
+    if (await isSessionRevoked(payload.userId, payload.iat)) throw new UnauthorizedError(SESSION_REVOKED_MESSAGE);
 
     req.user = { userId: payload.userId, email: payload.email, role: payload.role };
     touch(payload.userId); // last-seen for the admin live panel's active/inactive dot
@@ -28,17 +33,18 @@ export function authMiddleware(
   }
 }
 
-export function optionalAuthMiddleware(
+export async function optionalAuthMiddleware(
   req: AuthenticatedRequest,
   _res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
   try {
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith("Bearer ")) {
       const token = authHeader.slice("Bearer ".length);
       const payload = verifyAuthToken(token);
-      req.user = { userId: payload.userId, email: payload.email, role: payload.role };
+      // A session from before a password change counts as signed out.
+      if (!(await isSessionRevoked(payload.userId, payload.iat))) req.user = { userId: payload.userId, email: payload.email, role: payload.role };
     }
     next();
   } catch {

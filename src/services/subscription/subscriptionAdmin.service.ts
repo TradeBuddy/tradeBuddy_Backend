@@ -54,31 +54,102 @@ export async function updatePlan(id: string, input: Prisma.SubscriptionPlanUpdat
 export const listCoupons = () => repo.listCoupons(repo.client());
 export const couponRedemptions = (id: string) => repo.listRedemptions(repo.client(), id);
 
+type DiscountRule = { discountType: string; discountValue: number; planIds: string[]; startsAt: Date | null; endsAt: Date | null };
+
+/** Discounts may only target paid plans that exist (an empty list means every paid plan). */
+async function checkPlanIds(planIds: string[] | undefined) {
+  if (!planIds?.length) return;
+  const plans = await repo.listPlans(repo.client());
+  const bad = planIds.filter((id) => !plans.some((plan) => plan.id === id && !plan.isTrial));
+  if (bad.length) throw new BadRequestError(`Pick paid plans only - not a paid plan: ${bad.join(", ")}`);
+}
+
+/**
+ * The checks the request schema can only make on the fields sent: an edit that changes just the value or just one date
+ * is checked here against the stored row it merges into.
+ */
+function checkMergedRule(rule: DiscountRule) {
+  if (rule.discountType === "PERCENT" && rule.discountValue > 100) throw new BadRequestError("A percentage discount is at most 100");
+  if (rule.startsAt && rule.endsAt && rule.startsAt >= rule.endsAt) throw new BadRequestError("The end must be after the start");
+}
+
+/** The stored values of the fields an edit changes, for the audit trail (JSON-safe: dates become ISO strings). */
+function before(existing: object, input: object): Prisma.InputJsonValue {
+  const row = existing as Record<string, unknown>;
+  return JSON.parse(JSON.stringify(Object.fromEntries(Object.keys(input).map((key) => [key, row[key] ?? null])))) as Prisma.InputJsonValue;
+}
+const asJson = (value: object) => JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+
 export async function createCoupon(input: Prisma.CouponCreateInput, actorId: string) {
   if (await repo.findCouponByCode(repo.client(), input.code)) throw new ConflictError("A coupon with that code already exists");
+  await checkPlanIds(input.planIds as string[] | undefined);
   const coupon = await repo.createCoupon(repo.client(), { ...input, code: input.code.trim().toUpperCase() });
   await repo.audit(repo.client(), { actorId, action: "COUPON_CREATED", details: { couponId: coupon.id, code: coupon.code } });
   return coupon;
 }
 
-export async function updateCoupon(id: string, input: Prisma.CouponUpdateInput, actorId: string) {
-  if (!(await repo.findCoupon(repo.client(), id))) throw new NotFoundError("Coupon not found");
+export type CouponEdit = Partial<{
+  description: string | null;
+  discountType: "PERCENT" | "FLAT";
+  discountValue: number;
+  maxDiscountPaise: number | null;
+  planIds: string[];
+  minOrderPaise: number | null;
+  startsAt: Date | null;
+  endsAt: Date | null;
+  totalUsageLimit: number | null;
+  perUserLimit: number | null;
+  firstPurchaseOnly: boolean;
+  stackable: boolean;
+  isActive: boolean;
+}>;
+
+/** Edits a coupon. The code itself never changes - customers already have it and past redemptions point at it. */
+export async function updateCoupon(id: string, input: CouponEdit, actorId: string) {
+  const existing = await repo.findCoupon(repo.client(), id);
+  if (!existing) throw new NotFoundError("Coupon not found");
+  checkMergedRule({ ...existing, ...input });
+  await checkPlanIds(input.planIds);
+  if (input.totalUsageLimit != null && input.totalUsageLimit < existing.usedCount) {
+    throw new BadRequestError(`This coupon has been used ${existing.usedCount} times already, so its total limit can't be lower than that`);
+  }
+  const previous = before(existing, input); // taken before the write
   const coupon = await repo.updateCoupon(repo.client(), id, input);
-  await repo.audit(repo.client(), { actorId, action: "COUPON_UPDATED", details: { couponId: id, changes: input as Prisma.InputJsonValue } });
+  await repo.audit(repo.client(), { actorId, action: "COUPON_UPDATED", details: { couponId: id, code: existing.code, changes: asJson(input), before: previous } });
   return coupon;
 }
 
 export const listOffers = () => repo.listOffers(repo.client());
 
 export async function createOffer(input: Prisma.PromotionalOfferCreateInput, actorId: string) {
+  await checkPlanIds(input.planIds as string[] | undefined);
   const offer = await repo.createOffer(repo.client(), input);
   await repo.audit(repo.client(), { actorId, action: "OFFER_CREATED", details: { offerId: offer.id, name: offer.name } });
   return offer;
 }
 
-export async function updateOffer(id: string, input: Prisma.PromotionalOfferUpdateInput, actorId: string) {
+export type OfferEdit = Partial<{
+  name: string;
+  description: string | null;
+  discountType: "PERCENT" | "FLAT";
+  discountValue: number;
+  maxDiscountPaise: number | null;
+  planIds: string[];
+  startsAt: Date;
+  endsAt: Date;
+  firstPurchaseOnly: boolean;
+  stackableWithCoupons: boolean;
+  isActive: boolean;
+}>;
+
+export async function updateOffer(id: string, input: OfferEdit, actorId: string) {
+  const existing = await repo.findOffer(repo.client(), id);
+  if (!existing) throw new NotFoundError("Offer not found");
+  checkMergedRule({ ...existing, ...input });
+  await checkPlanIds(input.planIds);
+  const previous = before(existing, input); // taken before the write
   const offer = await repo.updateOffer(repo.client(), id, input);
-  await repo.audit(repo.client(), { actorId, action: "OFFER_UPDATED", details: { offerId: id, changes: input as Prisma.InputJsonValue } });
+  await repo.audit(repo.client(), { actorId, action: "OFFER_UPDATED", details: { offerId: id, name: existing.name, changes: asJson(input), before: previous } });
   return offer;
 }
 

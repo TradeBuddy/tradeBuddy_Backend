@@ -9,7 +9,9 @@ import * as connectionRepository from "../repositories/connection.repository.js"
 import * as upstoxClient from "../integrations/upstox/upstox.client.js";
 import { mapQuoteToTick } from "../integrations/upstox/upstox.mapper.js";
 import { GAP_FADE_EXIT_AT, INDICATOR_COOLDOWN_MS, MOMENTUM_LOCK_ARM, gapFadeExit, indicatorExit, istMinutes, middayMomentumExit, momentumCheckpoint } from "./autoPilot.service.js";
-import { AUTO_SIGNAL_EVIDENCE, MAX_CHASE, MONEY_GUIDE, RADAR_MOMENTUM_CHECKPOINTS, autoSignalsNow, rankSignals, roundTripCharges, type AutoSignal, type Experiment } from "./autoSignals.service.js";
+import { AUTO_SIGNAL_EVIDENCE, MAX_CHASE, MONEY_GUIDE, RADAR_MOMENTUM_CHECKPOINTS, autoSignalsNow, decorateBuy, rankSignals, roundTripCharges, type AutoSignal, type Experiment, type HiddenSignal } from "./autoSignals.service.js";
+import { entryState, signalQualityConfig } from "./signalQuality.js";
+import { getLatestPrediction } from "./predictionCache.js";
 import { deliverExternally, type ChannelAlert } from "./alertChannels.service.js";
 import { channelDeps } from "./tradeAlert.service.js";
 import { hasLiveAccess } from "./liveAccess.service.js";
@@ -47,6 +49,8 @@ export interface RadarSignalRow {
   exitAt: Date | null;
   exitReason: string | null;
   netPnl: number | null;
+  hidden?: boolean;
+  hiddenReason?: string | null;
 }
 
 /** The Radar follows open signals every 30 seconds (exit messages at most about half a minute behind the price). */
@@ -266,6 +270,27 @@ async function exitPrices(keys: string[], now: number): Promise<Map<string, { pr
 
 let cache: { at: number; data: Awaited<ReturnType<typeof autoSignalsNow>> } | null = null;
 
+/** The log row for a live signal (shown or hidden): the price a user would pay then, and its bid / ask. Pure. */
+export function signalRowData(s: AutoSignal | HiddenSignal, key: string, tradeDate: string, now: number) {
+  const c = s.contract!;
+  return {
+    signalKey: key, tradeDate, symbol: s.symbol, experiment: s.experiment, optionType: c.optionType, instrumentKey: c.instrumentKey, contractLabel: c.tradingName, strike: c.strike, expiry: c.expiry,
+    lotSize: c.lotSize, shownAt: new Date(now), entryPremium: c.premium, indexAtEntry: s.spot, indexStop: s.indexStop, targetPremium: c.targetPremium, stopPremium: c.stopPremium ?? s.today?.stopOptionPrice ?? null,
+    verdict: s.today?.verdict ?? null, rewardRisk: s.today?.rewardRisk ?? null, lastPremium: c.premium, lastPremiumAt: new Date(now), peakPremium: c.premium,
+    bidAtEntry: c.bid ?? null, askAtEntry: c.ask ?? null,
+    ...predictionColumns(s.symbol, now),
+  };
+}
+
+/** A3 made testable: the prediction engine's reading when the signal was logged - "NONE" when there was no reading within
+ *  the configured age (what the A3 rule itself sees). Read-only use of the engine's cache; the engine is unchanged. */
+export function predictionColumns(symbol: string, now: number) {
+  const p = getLatestPrediction(symbol, signalQualityConfig().indicatorPredictionMaxAgeSec * 1000, now);
+  return p
+    ? { predictionDirection: p.direction, predictionConfidence: p.directionConfidence, predictionProbabilityUp: p.probabilityUp, predictionAt: new Date(p.at) }
+    : { predictionDirection: "NONE", predictionConfidence: null, predictionProbabilityUp: null, predictionAt: null };
+}
+
 /** Record new BUY signals and follow the open ones. Safe to call any time; does nothing useful outside market hours. */
 export async function runRadarSignalPass(now = Date.now()): Promise<{ recorded: number; closed: number }> {
   const tradeDate = istDateKey(new Date(now));
@@ -287,8 +312,8 @@ export async function runRadarSignalPass(now = Date.now()): Promise<{ recorded: 
       const done = await prisma.optionsRadarSignal.update({ where: { id: row.id }, data: { status: "CLOSED", exitPremium: r2(exitPrice), exitAt: new Date(stale ? row.lastPremiumAt?.getTime() ?? now : now), exitReason: step.exit.reason,
         netPnl: signalNet(row.entryPremium, exitPrice, row.lotSize), peakPremium: step.peakPremium, lastPremium: r2(exitPrice), lastPremiumAt: new Date(quote?.at ?? now) } });
       closed += 1;
-      // A SELL message only for signals that got a BUY message (not WEAK) and only on the day.
-      if (!stale && done.verdict !== "WEAK") { const alert = sellAlert(done); alerts.push(alert); lossById.set(alert.id, signalLossAtStop(done)); }
+      // A SELL message only for signals that got a BUY message (shown, not WEAK) and only on the day.
+      if (!stale && !done.hidden && done.verdict !== "WEAK") { const alert = sellAlert(done); alerts.push(alert); lossById.set(alert.id, signalLossAtStop(done)); }
     } else if (quote) {
       await prisma.optionsRadarSignal.update({ where: { id: row.id }, data: { lastPremium: r2(quote.price), lastPremiumAt: new Date(quote.at), peakPremium: step.peakPremium } });
     }
@@ -303,16 +328,26 @@ export async function runRadarSignalPass(now = Date.now()): Promise<{ recorded: 
       const key = signalKeyFor(s, tradeDate, minutes);
       if (!c || !key || !shouldRecord(s, today, now)) continue;
       try {
-        const created = await prisma.optionsRadarSignal.create({ data: {
-          signalKey: key, tradeDate, symbol: s.symbol, experiment: s.experiment, optionType: c.optionType, instrumentKey: c.instrumentKey, contractLabel: c.tradingName, strike: c.strike, expiry: c.expiry,
-          lotSize: c.lotSize, shownAt: new Date(now), entryPremium: c.premium, indexAtEntry: s.spot, indexStop: s.indexStop, targetPremium: c.targetPremium, stopPremium: c.stopPremium ?? s.today?.stopOptionPrice ?? null,
-          verdict: s.today?.verdict ?? null, rewardRisk: s.today?.rewardRisk ?? null, lastPremium: c.premium, lastPremiumAt: new Date(now), peakPremium: c.premium,
-        } });
+        const created = await prisma.optionsRadarSignal.create({ data: signalRowData(s, key, tradeDate, now) });
         today.push({ symbol: s.symbol, experiment: s.experiment, status: "OPEN", exitAt: null });
         recorded += 1;
         if (created.verdict !== "WEAK") { const alert = buyAlert(created); alerts.push(alert); lossById.set(alert.id, signalLossAtStop(created)); }
       } catch (err) {
         if (!(err instanceof Error && /Unique constraint/i.test(err.message))) logger.warn({ err, key }, "Radar signals: could not record a signal");
+      }
+    }
+    // E2: signals a quality rule kept off the screen - same slot rules, recorded as hidden with the reason, no messages.
+    if (signalQualityConfig().logHiddenSignals) {
+      for (const s of data.hidden ?? []) {
+        const key = signalKeyFor(s, tradeDate, minutes);
+        if (!s.contract || !key || !shouldRecord(s, today, now)) continue;
+        try {
+          await prisma.optionsRadarSignal.create({ data: { ...signalRowData(s, key, tradeDate, now), hidden: true, hiddenReason: s.hiddenReason } });
+          today.push({ symbol: s.symbol, experiment: s.experiment, status: "OPEN", exitAt: null });
+          recorded += 1;
+        } catch (err) {
+          if (!(err instanceof Error && /Unique constraint/i.test(err.message))) logger.warn({ err, key }, "Radar signals: could not record a hidden signal");
+        }
       }
     }
   }
@@ -347,6 +382,13 @@ export function radarRecord(rows: Array<Pick<RadarSignalRow, "experiment" | "opt
   };
 }
 
+/** E2: how the signals each quality rule hid went (real option prices, followed like shown ones). Pure. */
+export function hiddenRecord(rows: Array<Pick<RadarSignalRow, "netPnl"> & { hiddenReason?: string | null }>) {
+  const closed = rows.filter((row) => row.netPnl !== null);
+  const reasons = [...new Set(closed.map((row) => row.hiddenReason ?? "UNKNOWN"))].sort();
+  return { all: agg(closed.map((row) => row.netPnl as number)), byReason: Object.fromEntries(reasons.map((r) => [r, agg(closed.filter((row) => (row.hiddenReason ?? "UNKNOWN") === r).map((row) => row.netPnl as number))])) };
+}
+
 let viewCache: { at: number; view: Awaited<ReturnType<typeof buildView>> } | null = null;
 /** What the Radar panel shows - the same for every viewer, so built at most every VIEW_TTL_MS and shared. */
 export async function radarSignalsView(now = Date.now()) {
@@ -357,7 +399,7 @@ export async function radarSignalsView(now = Date.now()) {
 }
 
 type ReconcileRow = Pick<RadarSignalRow, "symbol" | "experiment" | "optionType" | "signalKey" | "tradeDate" | "shownAt" | "entryPremium" | "lastPremium" | "status" | "exitAt">
-  & Partial<Pick<RadarSignalRow, "instrumentKey" | "contractLabel" | "lotSize" | "targetPremium" | "stopPremium" | "indexStop" | "verdict">>;
+  & Partial<Pick<RadarSignalRow, "instrumentKey" | "contractLabel" | "lotSize" | "targetPremium" | "stopPremium" | "indexStop" | "verdict" | "hidden" | "hiddenReason">>;
 
 /** A live card for a signal already logged: the logged contract and levels - the ones its BUY / SELL alerts use. Pure. */
 function asLogged(s: AutoSignal, row: ReconcileRow): AutoSignal {
@@ -366,7 +408,8 @@ function asLogged(s: AutoSignal, row: ReconcileRow): AutoSignal {
   const entry = row.entryPremium, lot = row.lotSize;
   const target = row.targetPremium ?? null, stop = row.stopPremium ?? null;
   const optionStop = s.experiment === "INDICATOR";
-  const contract = { ...c, instrumentKey: row.instrumentKey, tradingName: row.contractLabel, premium: entry, ask: null, bid: null, lotSize: lot, costPerLot: Math.round(entry * lot),
+  // The logged price is what the card quotes; the live bid / ask stay on it (D2 current bid, B2 chase check).
+  const contract = { ...c, instrumentKey: row.instrumentKey, tradingName: row.contractLabel, premium: entry, ask: c.ask, bid: c.bid, lotSize: lot, costPerLot: Math.round(entry * lot),
     targetPremium: target, stopPremium: optionStop ? stop : null, maxBuyPrice: r2(entry * (1 + MAX_CHASE)), trailFrom: c.trailFrom !== null ? r2(entry * (1 + MOMENTUM_LOCK_ARM)) : null };
   const verdict = row.verdict === "STRONG" || row.verdict === "OK" || row.verdict === "WEAK" ? row.verdict : s.today?.verdict ?? "OK";
   const today = s.today ? { ...s.today, verdict,
@@ -395,15 +438,26 @@ export function reconcileLiveSignalsWithToday(signals: AutoSignal[], todayRows: 
   const updated = signals.map((s) => {
     if (s.action !== "BUY_CALL" && s.action !== "BUY_PUT") return s;
     const optionType = s.action === "BUY_CALL" ? "CE" : "PE";
-    const openSame = openRows.find((r) => r.symbol === s.symbol && r.experiment === s.experiment && r.optionType === optionType);
+    // Decided once per slot: a signal first logged as hidden stays hidden while it is open (anything shown is logged).
+    const openHidden = openRows.find((r) => r.hidden && r.symbol === s.symbol && r.experiment === s.experiment);
+    if (openHidden) return { ...wait(s, `Not shown at ${at(openHidden.shownAt)} (${(openHidden.hiddenReason ?? "rule").toLowerCase().replace(/_/g, " ")}) - it is followed in the background only`), hiddenReason: (openHidden.hiddenReason ?? undefined) as AutoSignal["hiddenReason"] };
+    const openSame = openRows.find((r) => !r.hidden && r.symbol === s.symbol && r.experiment === s.experiment && r.optionType === optionType);
     if (openSame) {
       const maxBuy = openSame.entryPremium * (1 + MAX_CHASE);
-      const price = openSame.lastPremium ?? null;
+      // B2: the live ask (what a buyer pays now), else the last followed price.
+      const chase = signalQualityConfig().chaseGate;
+      const liveAsk = s.contract?.ask ?? null;
+      const price = chase ? liveAsk ?? openSame.lastPremium ?? null : openSame.lastPremium ?? null;
       if (now >= buyUntilFor(openSame).getTime()) return wait(s, `Shown at ${at(openSame.shownAt)} at ₹${openSame.entryPremium.toFixed(2)} - too late to buy now (only for people who already bought it)`);
-      if (price !== null && price > maxBuy) return wait(s, `Shown at ${at(openSame.shownAt)} at ₹${openSame.entryPremium.toFixed(2)} - the price is now above the most to pay (₹${r2(maxBuy).toFixed(2)}), so don't buy it now`);
-      return { ...asLogged(s, openSame), validUntil: at(buyUntilFor(openSame)), firstShown: { at: openSame.shownAt.toISOString(), premium: openSame.entryPremium } };
+      if (price !== null && price > maxBuy) {
+        const moved = wait(s, `${chase ? "PRICE MOVED - setup no longer valid: " : ""}shown at ${at(openSame.shownAt)} at ₹${openSame.entryPremium.toFixed(2)}, the price is now above the most to pay (₹${r2(maxBuy).toFixed(2)})`);
+        return chase ? { ...moved, state: "PRICE_MOVED" as const, lockable: false } : moved;
+      }
+      const logged = asLogged(s, openSame);
+      const st = entryState({ signalPrice: openSame.entryPremium, liveAsk, quoteAt: s.contract?.quoteAt ?? null, now });
+      return { ...logged, validUntil: at(buyUntilFor(openSame)), firstShown: { at: openSame.shownAt.toISOString(), premium: openSame.entryPremium }, state: st.state, stateDetail: st.detail, lockable: st.state === "SETUP_QUALIFIED" };
     }
-    const openOther = openRows.find((r) => r.symbol === s.symbol && r.experiment === s.experiment);
+    const openOther = openRows.find((r) => !r.hidden && r.symbol === s.symbol && r.experiment === s.experiment);
     if (openOther) return wait(s, `The ${s.symbol} ${side(openOther.optionType)} from ${at(openOther.shownAt)} is still open - no opposite ${side(optionType)} until it closes`);
     if (s.experiment === "INDICATOR") {
       const recentClosed = todayRows
@@ -422,18 +476,25 @@ export function reconcileLiveSignalsWithToday(signals: AutoSignal[], todayRows: 
     // A new signal the next pass logs: the indicator can be bought for INDICATOR_BUY_WINDOW_MS from now.
     return s.experiment === "INDICATOR" && !s.validUntil ? { ...s, validUntil: at(new Date(now + INDICATOR_BUY_WINDOW_MS)) } : s;
   });
-  return rankSignals(updated);
+  // Card fields (label, ticket) for every row; a logged signal keeps the entry state worked out above.
+  return rankSignals(updated).map((s) => {
+    const d = decorateBuy(s, now);
+    return s.state ? { ...d, state: s.state, stateDetail: s.stateDetail ?? null, lockable: s.lockable } : d;
+  });
 }
 
 /** Live checks (cached from the last pass, else computed now), today's logged signals with live P&L / exits, past days, and the record. */
 async function buildView(now: number) {
   const tradeDate = istDateKey(new Date(now));
   const data = cache && now - cache.at < 2 * PASS_MS ? cache.data : await autoSignalsNow(now);
-  const [todayRows, all, pastRows] = await Promise.all([
+  const [todayAll, allRows, pastRows] = await Promise.all([
     prisma.optionsRadarSignal.findMany({ where: { tradeDate }, orderBy: { shownAt: "desc" } }),
-    prisma.optionsRadarSignal.findMany({ where: { status: "CLOSED" }, select: { experiment: true, optionType: true, verdict: true, netPnl: true, tradeDate: true, exitAt: true } }),
-    prisma.optionsRadarSignal.findMany({ where: { status: "CLOSED", tradeDate: { lt: tradeDate } }, orderBy: { shownAt: "desc" }, take: 60 }),
+    prisma.optionsRadarSignal.findMany({ where: { status: "CLOSED" }, select: { experiment: true, optionType: true, verdict: true, netPnl: true, tradeDate: true, exitAt: true, hidden: true, hiddenReason: true } }),
+    prisma.optionsRadarSignal.findMany({ where: { status: "CLOSED", hidden: false, tradeDate: { lt: tradeDate } }, orderBy: { shownAt: "desc" }, take: 60 }),
   ]);
+  // The record users see is the signals they were shown; hidden ones are reported apart (E2).
+  const todayRows = todayAll.filter((row) => !row.hidden);
+  const all = allRows.filter((row) => !row.hidden);
   const pastSignals = pastRows.map((row) => ({ id: row.id, tradeDate: row.tradeDate, shownAt: row.shownAt.toISOString(), symbol: row.symbol, experiment: row.experiment, optionType: row.optionType, contract: row.contractLabel,
     verdict: row.verdict, entryPremium: row.entryPremium, exitPremium: row.exitPremium, exitAt: row.exitAt?.toISOString() ?? null, exitReason: row.exitReason, netPnl: row.netPnl }));
   const todaySignals = todayRows.map((row) => {
@@ -449,9 +510,9 @@ async function buildView(now: number) {
       buyUntil: buyUntil.toISOString(), canStillBuy, maxBuyPrice: r2(row.entryPremium * (1 + MAX_CHASE)),
     };
   });
-  const signals = reconcileLiveSignalsWithToday(data.signals, todayRows, now);
+  const signals = reconcileLiveSignalsWithToday(data.signals, todayAll, now);
   return { asOf: data.asOf, minutesIst: data.minutesIst, nextChance: nextChance(istMinutes(now), tradeDate), nextCheck: nextCheckInfo(istMinutes(now), tradeDate), dataStatus: data.dataStatus, eventToday: data.eventToday, guide: MONEY_GUIDE, signals, todaySignals, pastSignals,
-    record: { ...radarRecord(all, tradeDate), losingStreak: losingStreak(all) } };
+    record: { ...radarRecord(all, tradeDate), losingStreak: losingStreak(all), hidden: hiddenRecord(allRows.filter((row) => row.hidden)), basis: "Real option quotes from this log, 1 lot after charges - separate from the research numbers (model prices)" } };
 }
 
 let timer: ReturnType<typeof setInterval> | null = null;

@@ -13,6 +13,7 @@ import {
   MOMENTUM_ENTRY_DELAY, MOMENTUM_ENTRY_WINDOW, MOMENTUM_MIN_MOVE, MOMENTUM_PREDICTION_MAX_AGE_MS, gapFadeSignal, indicatorGuardBlock, indicatorSuggestion, intradayIndicatorRead, istMinutes,
   middayMomentumSignal, momentumCheckpoint, momentumGuardBlock, todaysFiveMinuteCloses,
 } from "./autoPilot.service.js";
+import { actionLabel, bestNowOnly, entryState, noDuplicateIndexBet, signalQualityConfig, signalRuleBlock, signalTicket, spreadPercent, type EntryState, type HiddenReason, type SignalTicket } from "./signalQuality.js";
 
 /**
  * Options Radar "What to buy now": the three tested intraday option signals (midday momentum with its prediction
@@ -53,6 +54,8 @@ export interface AutoSignalContract {
   /** Implied volatility of the contract (decimal), used to price the stop. */
   iv: number | null;
   delta: number | null;
+  /** (ask - bid) / ask in %, null without a two-sided quote. */
+  spreadPct?: number | null;
 }
 /**
  * Today's view of a live signal, from the live premium: what 1 lot makes if the target is hit and loses if the stop is
@@ -101,7 +104,21 @@ export interface AutoSignal {
   validUntil?: string | null;
   /** 1 = the best live signal to buy now. Only on BUY_CALL / BUY_PUT. */
   rank?: number;
+  /** D1: what the card says - "Setup qualified - call / put", never "Buy". */
+  actionLabel?: string;
+  /** B2 / B3: SETUP_QUALIFIED, PRICE_MOVED (ask above the most to pay) or STALE (price too old). Only on BUY_CALL / BUY_PUT. */
+  state?: EntryState;
+  stateDetail?: string | null;
+  /** Whether it can be locked now (SETUP_QUALIFIED only). */
+  lockable?: boolean;
+  /** D2: entry, bid, break-even, max loss, target and the record in words. */
+  ticket?: SignalTicket;
+  /** Set when a signal-quality rule turned this BUY into a WAIT (the code it is logged with). */
+  hiddenReason?: HiddenReason;
 }
+
+/** A BUY signal a signal-quality rule kept off the screen, with the reason - recorded and followed for comparison (E2). */
+export type HiddenSignal = AutoSignal & { hiddenReason: HiddenReason; hiddenDetail: string };
 
 /**
  * How each signal has done, per side, 1 lot after all charges and spread (research/options, 2 Dec 2026; model option
@@ -141,8 +158,8 @@ export function premiumLevels(experiment: Experiment, premium: number): { target
 }
 
 const SLIP = 0.003;
-/** Pay at most 3% above the price shown: past that the reward : risk shown no longer holds. */
-export const MAX_CHASE = 0.03;
+/** Pay at most this share above the price shown (SQ_MAX_CHASE_PERCENT, default 3%): past that the reward : risk shown no longer holds. */
+export const MAX_CHASE = signalQualityConfig().maxChasePercent / 100;
 /**
  * The Radar's midday-trend checks: the Auto-pilot's 11:30-14:00 plus 10:00, added by the pre-registered test of
  * 2 Dec 2026 (research/options/momentum-hours-preregistration-2026-12-02.json): 10:00 made money in both halves of the
@@ -158,8 +175,8 @@ export const RADAR_MOMENTUM_SIDE_ONLY: Readonly<Record<number, "CE" | "PE">> = O
   [11 * 60 + 15]: "PE", [11 * 60 + 45]: "PE", [12 * 60 + 15]: "PE", [12 * 60 + 45]: "PE", [13 * 60 + 15]: "CE", [13 * 60 + 45]: "CE",
 });
 export const RADAR_MOMENTUM_CHECKPOINTS: readonly number[] = [10 * 60, ...(MOMENTUM_CHECKPOINTS ?? [11 * 60 + 30, 12 * 60, 12 * 60 + 30, 13 * 60, 13 * 60 + 30, 14 * 60]), ...Object.keys(RADAR_MOMENTUM_SIDE_ONLY).map(Number)].sort((a, b) => a - b);
-/** Index prices older than this during market hours count as not updating: no new signals then. */
-export const STALE_AFTER_MS = 2 * 60_000;
+/** Index prices older than this during market hours count as not updating: no new signals then (SQ_MAX_TICK_AGE_SEC, default 2 min). */
+export const STALE_AFTER_MS = signalQualityConfig().maxTickAgeSec * 1000;
 /**
  * Money guidance for 1 lot (research/options CHANGELOG, 2 Dec 2026; 1-year replay, model prices, trend + opening-gap
  * signals): the worst fall from a high was Rs 27,201 (NIFTY) / Rs 24,816 (SENSEX), the longest losing run 8 / 12
@@ -171,7 +188,7 @@ export const SHOWCASE_SYMBOLS: readonly string[] = ["NIFTY", "SENSEX"];
 
 /** Losing signals of one kind today, from the Radar's own signal log (for the one-losing-call rule). */
 async function losingSignalsToday(experiment: Experiment, symbol: string, optionType: "CE" | "PE", now: number): Promise<number> {
-  return prisma.optionsRadarSignal.count({ where: { tradeDate: istDateKey(new Date(now)), symbol, experiment, optionType, status: "CLOSED", netPnl: { lt: 0 } } });
+  return prisma.optionsRadarSignal.count({ where: { tradeDate: istDateKey(new Date(now)), symbol, experiment, optionType, status: "CLOSED", netPnl: { lt: 0 }, hidden: false } });
 }
 /** Round-trip charges for 1 lot of a bought option (brokerage Rs 20 x 2, STT on the sell, exchange, SEBI, stamp, GST) - as in the research. Pure. */
 export function roundTripCharges(entryPremium: number, exitPremium: number, qty: number): number {
@@ -231,10 +248,13 @@ async function contractFor(symbol: string, experiment: Experiment, optionType: "
     const leg = buildLeg(chain.rows[findAtmIndex(chain.rows, spot)], optionType, "BUY", expiry, undefined, now);
     if (!leg) return null;
     const premium = r2(leg.entryPrice ?? leg.ask ?? leg.ltp);
-    // Data-quality guard (kept from 3 Dec): no card for an ultra-cheap or wide-spread quote - its real fill would differ
-    // a lot from the price shown. Not a strategy filter: NIFTY / SENSEX ATM next-expiry options normally pass.
-    if (premium < 20) return null;
-    if (leg.bid !== null && leg.ask !== null && leg.ask > 0 && (leg.ask - leg.bid) / leg.ask > 0.04) return null;
+    // Data-quality guard (kept from 3 Dec, B6): no card for an ultra-cheap quote - its real fill would differ a lot from
+    // the price shown. A wide spread is the spread gate's job (B1, signalQuality - the signal is hidden and logged);
+    // with that gate off the old fixed 4% limit applies here.
+    const cfg = signalQualityConfig();
+    if (premium < cfg.minPremium) return null;
+    const spreadPct = spreadPercent(leg.bid ?? null, leg.ask ?? null);
+    if (!cfg.spreadGate && spreadPct !== null && spreadPct > 4) return null;
     const day = expiry.slice(0, 10);
     const ddMon = new Date(`${day}T00:00:00Z`).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" }).toUpperCase();
     return {
@@ -243,6 +263,7 @@ async function contractFor(symbol: string, experiment: Experiment, optionType: "
       label: `${symbol} ${leg.strike} ${optionType} · ${new Date(`${day}T00:00:00Z`).toLocaleDateString("en-IN", { day: "2-digit", month: "short", timeZone: "UTC" })} expiry`,
       strike: leg.strike, optionType, expiry: day, premium, bid: leg.bid, ask: leg.ask, lotSize: leg.lotSize, costPerLot: Math.round(premium * leg.lotSize),
       ...premiumLevels(experiment, premium), quoteAt: leg.quoteTimestamp ?? null, iv: leg.iv ?? null, delta: leg.delta ?? null,
+      spreadPct: spreadPct === null ? null : Math.round(spreadPct * 100) / 100,
     };
   } catch (err) {
     logger.warn({ err, symbol }, "Auto-trade signals: contract quote unavailable");
@@ -271,7 +292,7 @@ export async function indianEventToday(now: number): Promise<EventToday | null> 
   }
 }
 
-export async function autoSignalsNow(now = Date.now(), losses: (experiment: Experiment, symbol: string, optionType: "CE" | "PE") => Promise<number> = (e, sym, o) => losingSignalsToday(e, sym, o, now)): Promise<{ asOf: string; minutesIst: string; signals: AutoSignal[]; dataStatus: DataStatus; eventToday: EventToday | null }> {
+export async function autoSignalsNow(now = Date.now(), losses: (experiment: Experiment, symbol: string, optionType: "CE" | "PE") => Promise<number> = (e, sym, o) => losingSignalsToday(e, sym, o, now)): Promise<{ asOf: string; minutesIst: string; signals: AutoSignal[]; hidden: HiddenSignal[]; dataStatus: DataStatus; eventToday: EventToday | null }> {
   const marketOpen = isIndianMarketOpen(new Date(now));
   const eventToday = await indianEventToday(now);
   const staleSymbols: string[] = [];
@@ -341,8 +362,56 @@ export async function autoSignalsNow(now = Date.now(), losses: (experiment: Expe
     }
   }
   const withToday = signals.map((s) => (isBuy(s) && s.contract ? { ...s, today: todayView(s, s.contract, now) } : s));
+  const openSignals = signalQualityConfig().noDuplicateIndexBet
+    ? await prisma.optionsRadarSignal.findMany({ where: { tradeDate: istDateKey(new Date(now)), status: "OPEN", hidden: false }, select: { symbol: true, optionType: true } })
+    : [];
+  const { shown, hidden } = applySignalQuality(withToday, { eventToday, openSignals, prediction: (symbol) => getLatestPrediction(symbol, signalQualityConfig().indicatorPredictionMaxAgeSec * 1000, now) }, now);
   const dataStatus: DataStatus = staleSymbols.length
     ? { ok: false, staleSymbols, message: `Prices for ${staleSymbols.join(" and ")} are not updating. Don't buy now. If you hold a signal, keep your stop-loss order at your broker.` }
     : { ok: true, staleSymbols: [], message: null };
-  return { asOf: new Date(now).toISOString(), minutesIst: hhmm(minutes), signals: rankSignals(withToday), dataStatus, eventToday };
+  return { asOf: new Date(now).toISOString(), minutesIst: hhmm(minutes), signals: shown, hidden, dataStatus, eventToday };
+}
+
+/** A hidden BUY as the WAIT row the user sees: same signal, no contract, the rule's reason. Pure. */
+export function asHiddenWait(s: AutoSignal, code: HiddenReason, detail: string): AutoSignal {
+  return { ...s, action: "WAIT", reason: `Not shown: ${detail}`, contract: null, today: undefined, rank: undefined, ticket: undefined, state: undefined, lockable: undefined, actionLabel: actionLabel("WAIT"), hiddenReason: code };
+}
+
+/** Card fields for a shown BUY: label, entry state (B2 / B3 against its own fresh price) and the D2 ticket. Pure. */
+export function decorateBuy(s: AutoSignal, now: number): AutoSignal {
+  if (!isBuy(s)) return { ...s, actionLabel: actionLabel(s.action) };
+  const c = s.contract;
+  const st = c ? entryState({ signalPrice: c.premium, liveAsk: c.ask, quoteAt: c.quoteAt, now }) : { state: "STALE" as const, detail: "No option quote yet" };
+  const evidence = c ? AUTO_SIGNAL_EVIDENCE[s.experiment][c.optionType] : null;
+  return {
+    ...s, actionLabel: actionLabel(s.action), state: st.state, stateDetail: st.detail, lockable: st.state === "SETUP_QUALIFIED",
+    ...(c ? { ticket: signalTicket({ entry: c.premium, bid: c.bid, lotSize: c.lotSize, charges: roundTripCharges(c.premium, c.premium, c.lotSize), lossAtStop: s.today?.lossAtStop ?? null, target: c.targetPremium, evidence }) } : {}),
+  };
+}
+
+/**
+ * The signal-quality rules over today's signals (signalQuality.ts): A1-A4 and B1 per signal, then A5 (only the best
+ * BUY). Every BUY a rule removes comes back in `hidden` with its contract, for the log (E2); the user sees a WAIT row
+ * saying why. Pure given the inputs.
+ */
+export function applySignalQuality(signals: AutoSignal[], ctx: { eventToday: EventToday | null; prediction: (symbol: string) => { direction: string } | null; openSignals?: Array<{ symbol: string; optionType: string }> }, now: number): { shown: AutoSignal[]; hidden: HiddenSignal[] } {
+  const hidden: HiddenSignal[] = [];
+  const ruled = signals.map((s) => {
+    if (!isBuy(s)) return s;
+    const optionType = s.action === "BUY_CALL" ? "CE" : "PE";
+    const block = signalRuleBlock({ symbol: s.symbol, experiment: s.experiment, optionType, verdict: s.today?.verdict ?? null, rewardRisk: s.today?.rewardRisk ?? null, bid: s.contract?.bid ?? null, ask: s.contract?.ask ?? null },
+      { eventToday: ctx.eventToday, prediction: s.experiment === "INDICATOR" ? ctx.prediction(s.symbol) : null });
+    if (!block) return s;
+    hidden.push({ ...s, hiddenReason: block.code, hiddenDetail: block.detail });
+    return asHiddenWait(s, block.code, block.detail);
+  });
+  const best = bestNowOnly(rankSignals(ruled));
+  const notBestDetail = "another signal ranks higher right now - only the best one is shown";
+  for (const s of best.hidden) hidden.push({ ...s, rank: undefined, hiddenReason: "NOT_BEST_NOW", hiddenDetail: notBestDetail });
+  const dup = noDuplicateIndexBet(best.shown, ctx.openSignals ?? []);
+  const dupDetail = "the same bet on the other index is already shown or open - one index per direction";
+  for (const s of dup.hidden) hidden.push({ ...s, rank: undefined, hiddenReason: "DUPLICATE_INDEX_BET", hiddenDetail: dupDetail });
+  const notBest = new Set(best.hidden), dupes = new Set(dup.hidden);
+  const shown = rankSignals(best.shown.concat(best.hidden).map((s) => (notBest.has(s) ? asHiddenWait(s, "NOT_BEST_NOW", notBestDetail) : dupes.has(s) ? asHiddenWait(s, "DUPLICATE_INDEX_BET", dupDetail) : s))).map((s) => decorateBuy(s, now));
+  return { shown, hidden };
 }

@@ -72,6 +72,29 @@ export function nextPaidStart(periods: PeriodLike[], now: Date): Date {
   return start;
 }
 
+/**
+ * Unused free-trial time (ms) carried into a paid period bought during the trial, so buying early never costs trial
+ * days: the running trial's time left after `paidStart` (normally now). Time already covered by other paid or granted
+ * access (the paid period starts later) is not counted twice.
+ */
+export function trialCarryOverMs(periods: PeriodLike[], now: Date, paidStart: Date): number {
+  let carry = 0;
+  for (const period of periods) {
+    if (period.status !== "TRIAL" || period.startAt > now || period.endAt <= now) continue;
+    carry += Math.max(0, period.endAt.getTime() - Math.max(now.getTime(), paidStart.getTime()));
+  }
+  return carry;
+}
+
+/** "6 days 4 hours" / "1 day" / "5 hours" - a carried-over span in words (whole hours, rounded down). */
+export function durationInWords(ms: number): string {
+  const hours = Math.floor(ms / 3_600_000), days = Math.floor(hours / 24), rest = hours % 24;
+  const part = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+  if (days && rest) return `${part(days, "day")} ${part(rest, "hour")}`;
+  if (days) return part(days, "day");
+  return hours ? part(hours, "hour") : "less than an hour";
+}
+
 export function hasUsedTrial(periods: PeriodLike[]): boolean {
   return periods.some((period) => period.source === "TRIAL");
 }

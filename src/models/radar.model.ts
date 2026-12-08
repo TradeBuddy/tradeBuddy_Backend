@@ -50,10 +50,12 @@ export interface RankedOpportunityDto {
   dataTimestamp?: string | null;
   /** The underlying's independent-evidence prediction at this scan. */
   prediction?: Pick<PredictionDto, "direction" | "probabilityUp" | "directionConfidence" | "expectedRange" | "summary" | "validUntil"> | null;
-  /** Share of the version's expected move already travelled in its direction (>= 0.7 = DECAYING). */
+  /** Share of the version's expected move already travelled in its direction (>= DECAY_THRESHOLD = DECAYING; SQ_DECAY_THRESHOLD). */
   decay?: { travelledFraction: number; spotAtVersion: number; expectedMoveAtVersion: number | null } | null;
   /** Why it's held at WATCH/PAUSED (conflicts, unconfirmed direction change, event). */
   heldBack?: string[];
+  /** C1 (signalQuality): BUY = may be offered as a trade; RESEARCH = multi-leg, research / advanced view only (no buy action). */
+  surface?: "BUY" | "RESEARCH";
   /** The underlying's Radar decision (STRONG_SETUP ... NO_TRADE). */
   decision?: RadarDecision;
   /** Rulebook §65 state (QUALIFIED / WATCH / WAIT_CONFIRMATION / WEAKENING ...). */

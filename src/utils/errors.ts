@@ -67,12 +67,17 @@ export class ExternalServiceError extends AppError {
 
 /** A premium feature without a valid subscription (402 - the client shows the upgrade / renew prompt). */
 export class SubscriptionRequiredError extends AppError {
-  constructor(feature: string, expired: boolean) {
+  /** `trialEnded`: what ran out was the free trial (no plan was ever bought), so the prompt says so. */
+  constructor(feature: string, expired: boolean, trialEnded = false) {
     super(
-      expired ? "Your subscription has ended - renew to keep using this feature" : "This feature needs an active subscription or free trial",
+      trialEnded
+        ? "Your free trial has ended - choose a plan to keep using this feature"
+        : expired
+          ? "Your subscription has ended - renew to keep using this feature"
+          : "This feature needs an active subscription or free trial",
       402,
       "SUBSCRIPTION_REQUIRED",
-      { feature, expired }
+      { feature, expired, trialEnded }
     );
   }
 }

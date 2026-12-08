@@ -35,6 +35,12 @@ export interface AccessDto {
   daysLeft: number;
   /** Cancelled: access continues to endsAt, no renewal reminders. */
   cancelAtPeriodEnd: boolean;
+  /**
+   * With status EXPIRED: what ran out last - the free trial or a plan (bought or granted) - and when. Lets the client
+   * say "your free trial has ended" rather than treating a trial user as a lapsed subscriber. Null otherwise.
+   */
+  endedFrom: "TRIAL" | "PLAN" | null;
+  endedAt: string | null;
 }
 
 export interface SubscriptionStatusDto {
@@ -65,7 +71,19 @@ export function accessFrom(periods: PeriodRow[], now: Date): AccessDto {
   const current = currentPeriod(periods as unknown as PeriodLike[], now) as unknown as PeriodRow | null;
   if (!current) {
     const hadAny = periods.some((period) => period.status !== "PENDING_PAYMENT");
-    return { active: false, status: hadAny ? "EXPIRED" : "NONE", planName: null, planCode: null, features: [], endsAt: null, daysLeft: 0, cancelAtPeriodEnd: false };
+    const last = lastEnded(periods, now);
+    return {
+      active: false,
+      status: hadAny ? "EXPIRED" : "NONE",
+      planName: null,
+      planCode: null,
+      features: [],
+      endsAt: null,
+      daysLeft: 0,
+      cancelAtPeriodEnd: false,
+      endedFrom: hadAny && last ? (last.period.source === "TRIAL" ? "TRIAL" : "PLAN") : null,
+      endedAt: hadAny && last ? last.endedAt.toISOString() : null,
+    };
   }
   const endsAt = accessEndsAt(periods as unknown as PeriodLike[], now);
   // An empty feature list on a plan means every premium feature (older plans, or an admin who cleared it).
@@ -79,7 +97,21 @@ export function accessFrom(periods: PeriodRow[], now: Date): AccessDto {
     endsAt: endsAt?.toISOString() ?? null,
     daysLeft: daysLeft(endsAt, now),
     cancelAtPeriodEnd: current.cancelledAt !== null && current.status !== "CANCELLED",
+    endedFrom: null,
+    endedAt: null,
   };
+}
+
+/** The access period that ended most recently (a period cancelled straight away ends when it was cancelled). */
+function lastEnded(periods: PeriodRow[], now: Date): { period: PeriodRow; endedAt: Date } | null {
+  let best: { period: PeriodRow; endedAt: Date } | null = null;
+  for (const period of periods) {
+    if (period.status === "PENDING_PAYMENT" || period.startAt > now) continue;
+    const cut = period.status === "CANCELLED" && period.cancelledAt && period.cancelledAt < period.endAt ? period.cancelledAt : period.endAt;
+    const endedAt = cut < now ? cut : now;
+    if (!best || endedAt > best.endedAt) best = { period, endedAt };
+  }
+  return best;
 }
 
 // --- premium access (cached - checked on every premium request) --------------------------------------------------

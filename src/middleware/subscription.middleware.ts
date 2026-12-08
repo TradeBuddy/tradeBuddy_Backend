@@ -15,7 +15,7 @@ export function requireFeature(feature: FeatureKey) {
       if (!req.user) throw new UnauthorizedError("Missing authorization token");
       if (await canUse(req.user, feature)) return next();
       const access = await getAccess(req.user.userId);
-      throw new SubscriptionRequiredError(feature, access.status === "EXPIRED");
+      throw new SubscriptionRequiredError(feature, access.status === "EXPIRED", access.endedFrom === "TRIAL");
     } catch (error) {
       next(error);
     }

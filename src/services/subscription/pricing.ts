@@ -183,6 +183,102 @@ export function priceQuote(input: {
   };
 }
 
+// --- coupons to pick from at checkout --------------------------------------------------------------------------------
+
+export interface CheckoutCouponInput {
+  coupon: CouponInput & { description: string | null };
+  /** How many times this buyer has already used it. */
+  userRedemptions: number;
+}
+
+export interface CheckoutCouponChoice {
+  code: string;
+  description: string | null;
+  discountType: DiscountKind;
+  discountValue: number;
+  maxDiscountPaise: number | null;
+  minOrderPaise: number | null;
+  firstPurchaseOnly: boolean;
+  endsAt: Date | null;
+  /** Empty = every paid plan. */
+  planIds: string[];
+  /** Uses this buyer has left, when the coupon limits them. */
+  usesLeftForYou: number | null;
+  /** It adds to the automatic offer on this plan instead of replacing it. */
+  stacksWithOffer: boolean;
+  /** Can be applied to this plan now. */
+  eligible: boolean;
+  /** Why not, when it can't. */
+  reason: string | null;
+  /** The coupon's own line on this plan's bill. */
+  couponDiscountPaise: number;
+  /** How much less the buyer pays with it than without it (tax included) - what picking it is worth. */
+  savingsPaise: number;
+  /** What the buyer pays with it. */
+  totalPaise: number;
+  /** E.g. that the automatic offer already saves more, so this coupon wouldn't lower the price. */
+  note: string | null;
+  /** The one that saves the most on this plan. */
+  best: boolean;
+}
+
+/**
+ * Coupons to offer a buyer for one plan, each priced exactly as /quote and checkout would price it. Coupons this buyer
+ * can never use (used up, already redeemed, first purchase only after buying before) are left out; those that would
+ * work on another plan or a bigger order are kept, marked not eligible, with the reason.
+ * Order: the biggest saving first, then eligible ones that wouldn't lower this price, then the rest.
+ */
+export function checkoutCouponChoices(input: {
+  plan: PlanPriceInput;
+  offer: OfferInput | null;
+  coupons: CheckoutCouponInput[];
+  now: Date;
+  isFirstPurchase: boolean;
+  taxBps: number;
+  taxLabel?: string;
+  allowStacking: boolean;
+}): { baseline: Quote; choices: CheckoutCouponChoice[] } {
+  const { plan, offer, now, isFirstPurchase } = input;
+  const price = (coupon: CouponInput | null) =>
+    priceQuote({ plan, offer, coupon, taxBps: input.taxBps, taxLabel: input.taxLabel, allowStacking: input.allowStacking });
+  const baseline = price(null);
+
+  const choices: CheckoutCouponChoice[] = [];
+  for (const { coupon, userRedemptions } of input.coupons) {
+    const usedUp = coupon.totalUsageLimit !== null && coupon.usedCount >= coupon.totalUsageLimit;
+    const usedByYou = coupon.perUserLimit !== null && userRedemptions >= coupon.perUserLimit;
+    if (!coupon.isActive || usedUp || usedByYou || (coupon.firstPurchaseOnly && !isFirstPurchase)) continue;
+
+    const reason = couponProblem(coupon, plan, { now, isFirstPurchase, userRedemptions });
+    const quote = reason ? null : price(coupon);
+    choices.push({
+      code: coupon.code,
+      description: coupon.description,
+      discountType: coupon.discountType,
+      discountValue: coupon.discountValue,
+      maxDiscountPaise: coupon.maxDiscountPaise,
+      minOrderPaise: coupon.minOrderPaise,
+      firstPurchaseOnly: coupon.firstPurchaseOnly,
+      endsAt: coupon.endsAt,
+      planIds: coupon.planIds,
+      usesLeftForYou: coupon.perUserLimit === null ? null : coupon.perUserLimit - userRedemptions,
+      stacksWithOffer: Boolean(offer) && input.allowStacking && coupon.stackable && Boolean(offer?.stackableWithCoupons),
+      eligible: reason === null,
+      reason,
+      couponDiscountPaise: quote?.coupon?.discountPaise ?? 0,
+      savingsPaise: quote ? Math.max(0, baseline.totalPaise - quote.totalPaise) : 0,
+      totalPaise: quote?.totalPaise ?? baseline.totalPaise,
+      note: quote && !quote.coupon ? quote.notes[0] ?? null : null,
+      best: false,
+    });
+  }
+
+  const rank = (choice: CheckoutCouponChoice) => (!choice.eligible ? 2 : choice.savingsPaise > 0 ? 0 : 1);
+  choices.sort((a, b) => rank(a) - rank(b) || b.savingsPaise - a.savingsPaise || a.code.localeCompare(b.code));
+  if (choices[0]?.eligible && choices[0].savingsPaise > 0) choices[0].best = true;
+  return { baseline, choices };
+}
+
 /** ₹1,234.50 - for messages; the UI formats on its own. */
 export function formatInr(paise: number): string {
   const rupees = paise / 100;

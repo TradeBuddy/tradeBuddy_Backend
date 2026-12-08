@@ -5,7 +5,7 @@ import { authMiddleware, optionalAuthMiddleware } from "../middleware/auth.middl
 import { validate } from "../middleware/validation.middleware.js";
 import { rateLimit } from "../middleware/rateLimit.middleware.js";
 import { sendSuccess } from "../utils/api-response.js";
-import { cancelSchema, paymentFailureSchema, quoteSchema, verifyCheckoutSchema } from "../models/subscription.model.js";
+import { cancelSchema, checkoutOffersQuerySchema, paymentFailureSchema, quoteSchema, verifyCheckoutSchema } from "../models/subscription.model.js";
 import * as subscriptions from "../services/subscription/subscription.service.js";
 import * as payments from "../services/subscription/payment.service.js";
 import * as repo from "../repositories/subscription.repository.js";
@@ -77,6 +77,10 @@ router.post("/trial", checkout, handle(async (req, res) => sendSuccess(res, awai
 router.post("/quote", quotes, validate(quoteSchema), handle(async (req, res) => {
   const { planId, couponCode } = req.body as { planId: string; couponCode?: string | null };
   sendSuccess(res, (await subscriptions.quoteFor(userId(req), planId, couponCode)).quote, "Price");
+}));
+// The coupons and offers to pick from for one plan, each priced for the caller - no code to type.
+router.get("/offers", quotes, validate(checkoutOffersQuerySchema, "query"), handle(async (req, res) => {
+  sendSuccess(res, await subscriptions.checkoutOffersFor(userId(req), String(req.query.planId)), "Offers for this plan");
 }));
 router.post("/checkout", checkout, validate(quoteSchema), handle(async (req, res) => {
   const { planId, couponCode } = req.body as { planId: string; couponCode?: string | null };

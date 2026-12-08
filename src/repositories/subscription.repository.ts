@@ -136,6 +136,23 @@ export function updateCoupon(db: Db, id: string, data: Prisma.CouponUpdateInput)
 export function countUserRedemptions(db: Db, couponId: string, userId: string) {
   return db.couponRedemption.count({ where: { couponId, userId } });
 }
+/** Coupons an admin chose to list at checkout that are active and within their dates now. */
+export function listCheckoutCoupons(db: Db, now: Date) {
+  return db.coupon.findMany({
+    where: {
+      isActive: true,
+      showInCheckout: true,
+      AND: [{ OR: [{ startsAt: null }, { startsAt: { lte: now } }] }, { OR: [{ endsAt: null }, { endsAt: { gt: now } }] }],
+    },
+    orderBy: { createdAt: "desc" },
+  });
+}
+/** How many times this user has used each of these coupons. */
+export async function countUserRedemptionsByCoupon(db: Db, userId: string, couponIds: string[]): Promise<Map<string, number>> {
+  if (couponIds.length === 0) return new Map();
+  const rows = await db.couponRedemption.groupBy({ by: ["couponId"], where: { userId, couponId: { in: couponIds } }, _count: { _all: true } });
+  return new Map(rows.map((row) => [row.couponId, row._count._all]));
+}
 /** Takes one use of a coupon if its total limit allows - atomic, so two buyers can't both take the last use. */
 export async function takeCouponUse(db: Db, couponId: string): Promise<boolean> {
   const updated = await db.$executeRaw`UPDATE "Coupon" SET "usedCount" = "usedCount" + 1, "updatedAt" = NOW() WHERE "id" = ${couponId} AND ("totalUsageLimit" IS NULL OR "usedCount" < "totalUsageLimit")`;

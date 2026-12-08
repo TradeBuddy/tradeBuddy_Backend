@@ -3,7 +3,7 @@ import { logger } from "../../utils/logger.js";
 import { BadRequestError, ConflictError, NotFoundError } from "../../utils/errors.js";
 import * as repo from "../../repositories/subscription.repository.js";
 import { ALL_FEATURES, accessEndsAt, addDays, currentPeriod, daysLeft, hasUsedTrial, nextPaidStart, trialCarryOverMs, upcomingPeriods, type FeatureKey, type PeriodLike } from "./periods.js";
-import { bestOffer, couponProblem, priceQuote, type CouponInput, type OfferInput, type Quote } from "./pricing.js";
+import { bestOffer, checkoutCouponChoices, couponProblem, priceQuote, type CheckoutCouponChoice, type CouponInput, type OfferInput, type Quote } from "./pricing.js";
 import { istDate, notify } from "./subscriptionNotices.service.js";
 
 type PeriodRow = Awaited<ReturnType<typeof repo.findPeriods>>[number];
@@ -206,6 +206,61 @@ export async function quoteFor(userId: string, planId: string, couponCode: strin
   }
   const quote = priceQuote({ plan, offer, coupon, taxBps: settings.taxBps, taxLabel: settings.taxLabel, allowStacking: settings.allowStacking });
   return { plan, quote };
+}
+
+export interface CheckoutOffersDto {
+  planId: string;
+  /** The price with no coupon - the automatic offer (if any) already in it. */
+  baseline: Quote;
+  /** The automatic offer on this plan, applied without a code. */
+  autoOffer: { id: string; name: string; description: string | null; discountPaise: number; endsAt: string } | null;
+  coupons: (Omit<CheckoutCouponChoice, "endsAt" | "planIds"> & { endsAt: string | null; planNames: string[] })[];
+}
+
+/**
+ * The offers a buyer can pick from for one plan: the automatic offer and the coupons an admin listed at checkout, each
+ * priced for this buyer. Applying one still goes through /quote and /checkout, which check it again.
+ */
+export async function checkoutOffersFor(userId: string, planId: string, now = new Date(), db: repo.Db = repo.client()): Promise<CheckoutOffersDto> {
+  const plan = await repo.findPlan(db, planId);
+  if (!plan || !plan.isActive) throw new NotFoundError("That plan isn't available");
+  if (plan.isTrial) throw new BadRequestError("The free trial isn't bought - start it from the pricing page");
+  const [settings, offers, paidBefore, listed, plans] = await Promise.all([
+    repo.getSettings(db),
+    repo.listLiveOffers(db, now),
+    repo.countPaidPayments(db, userId),
+    repo.listCheckoutCoupons(db, now),
+    repo.listPlans(db, true),
+  ]);
+  const isFirstPurchase = paidBefore === 0;
+  const offer = bestOffer(offers as OfferInput[], plan, { now, isFirstPurchase });
+  const used = await repo.countUserRedemptionsByCoupon(db, userId, listed.map((coupon) => coupon.id));
+  const { baseline, choices } = checkoutCouponChoices({
+    plan,
+    offer,
+    coupons: listed.map((coupon) => ({ coupon: coupon as CouponInput & { description: string | null }, userRedemptions: used.get(coupon.id) ?? 0 })),
+    now,
+    isFirstPurchase,
+    taxBps: settings.taxBps,
+    taxLabel: settings.taxLabel,
+    allowStacking: settings.allowStacking,
+  });
+  const planName = new Map(plans.map((row) => [row.id, row.name]));
+  const fullOffer = offer ? offers.find((row) => row.id === offer.id) : undefined;
+  return {
+    planId: plan.id,
+    baseline,
+    autoOffer:
+      offer && baseline.offer
+        ? { id: offer.id, name: offer.name, description: fullOffer?.description ?? null, discountPaise: baseline.offer.discountPaise, endsAt: offer.endsAt.toISOString() }
+        : null,
+    coupons: choices.map(({ endsAt, planIds, ...choice }) => ({
+      ...choice,
+      endsAt: endsAt ? endsAt.toISOString() : null,
+      // Plans that are no longer sold are left out of the names.
+      planNames: planIds.map((id) => planName.get(id)).filter((name): name is string => Boolean(name)),
+    })),
+  };
 }
 
 // --- activation (called by the payment service inside its transaction) ----------------------------------------------

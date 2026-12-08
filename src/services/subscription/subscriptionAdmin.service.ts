@@ -101,6 +101,7 @@ export type CouponEdit = Partial<{
   perUserLimit: number | null;
   firstPurchaseOnly: boolean;
   stackable: boolean;
+  showInCheckout: boolean;
   isActive: boolean;
 }>;
 

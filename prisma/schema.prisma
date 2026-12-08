@@ -976,6 +976,9 @@ model Coupon {
   firstPurchaseOnly Boolean      @default(false)
   /// May combine with an automatic offer (also needs SubscriptionSettings.allowStacking and the offer's consent).
   stackable         Boolean      @default(false)
+  /// Listed to buyers at checkout (with its conditions and savings) so they can pick it without typing the code.
+  /// Off: only people who were given the code can use it.
+  showInCheckout    Boolean      @default(false)
   isActive          Boolean      @default(true)
   usedCount         Int          @default(0)
   createdAt         DateTime     @default(now())

@@ -9,6 +9,7 @@ const isoDate = z.coerce.date();
 
 export const planIdSchema = z.object({ planId: z.string().min(1).max(64) });
 export const quoteSchema = z.object({ planId: z.string().min(1).max(64), couponCode: couponCode.optional().nullable() });
+export const checkoutOffersQuerySchema = z.object({ planId: z.string().min(1).max(64) });
 export const verifyCheckoutSchema = z.object({
   razorpayOrderId: z.string().min(1).max(100),
   razorpayPaymentId: z.string().min(1).max(100),
@@ -74,6 +75,7 @@ export const couponSchema = z
     perUserLimit: z.number().int().min(1).nullable().optional(),
     firstPurchaseOnly: z.boolean().default(false),
     stackable: z.boolean().default(false),
+    showInCheckout: z.boolean().default(false),
     isActive: z.boolean().default(true),
   })
   .refine(percentWithinRange, { message: "A percentage discount is at most 100", path: ["discountValue"] })
@@ -92,6 +94,7 @@ export const couponUpdateSchema = z
     perUserLimit: z.number().int().min(1).nullable(),
     firstPurchaseOnly: z.boolean(),
     stackable: z.boolean(),
+    showInCheckout: z.boolean(),
     isActive: z.boolean(),
   })
   .partial()

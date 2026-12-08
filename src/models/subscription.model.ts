@@ -138,8 +138,10 @@ export const settingsSchema = z
     taxBps: z.number().int().min(0).max(5000),
     taxLabel: z.string().trim().min(1).max(20),
     allowStacking: z.boolean(),
-    trialReminderDays: z.number().int().min(0).max(30),
-    paidReminderDays: z.array(z.number().int().min(1).max(60)).max(5),
+    /** Days before the trial's expiry date to remind on; 0 = on the expiry date. */
+    trialReminderDays: z.array(z.number().int().min(0).max(30)).max(5),
+    /** Days before a paid plan's expiry date to remind on; 0 = on the expiry date. */
+    paidReminderDays: z.array(z.number().int().min(0).max(60)).max(5),
     businessName: z.string().trim().min(1).max(100),
     businessGstin: z.string().trim().max(20).nullable(),
   })

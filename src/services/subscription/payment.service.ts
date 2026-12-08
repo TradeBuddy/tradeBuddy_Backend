@@ -7,7 +7,7 @@ import * as razorpay from "../../integrations/razorpay/razorpay.client.js";
 import { activatePaidPeriod, forgetAccess, getStatus, quoteFor, type SubscriptionStatusDto } from "./subscription.service.js";
 import { formatInr, type Quote } from "./pricing.js";
 import { durationInWords } from "./periods.js";
-import { istDate, notify } from "./subscriptionNotices.service.js";
+import { istDate, mySubscriptionLink, notify } from "./subscriptionNotices.service.js";
 
 /**
  * Checkout: the server prices the plan and creates the Razorpay order (the browser never sets an amount). Access is
@@ -85,10 +85,13 @@ export async function activatePayment(paymentId: string, providerPaymentId: stri
     result.payment.userId,
     renewal ? "RENEWED" : "ACTIVATED",
     `${result.payment.id}:activated`,
-    renewal ? "Subscription renewed" : "Subscription active",
-    renewal
-      ? `Thanks! Your ${period.plan.name} renewal starts ${istDate(period.startAt)}, right after your current period, and runs until ${istDate(period.endAt)}.`
-      : `Thanks! Your ${period.plan.name} plan is active until ${istDate(period.endAt)}.${trialCarryMs > 0 ? ` That includes the ${durationInWords(trialCarryMs)} left on your free trial.` : ""}`
+    renewal ? "Payment received - subscription renewed" : "Payment received - subscription active",
+    `Thanks - your payment of ${formatInr(result.payment.amountPaise)} was successful. ` +
+      (renewal
+        ? `Your ${period.plan.name} renewal starts ${istDate(period.startAt)}, right after your current period, and runs until ${istDate(period.endAt)}.`
+        : `Your ${period.plan.name} plan is active until ${istDate(period.endAt)}.${trialCarryMs > 0 ? ` That includes the ${durationInWords(trialCarryMs)} left on your free trial.` : ""}`) +
+      " Your GST invoice is in My Subscription.",
+    mySubscriptionLink("View plan & invoice")
   );
   return true;
 }
@@ -139,7 +142,7 @@ async function recordFailure(paymentId: string, reason: string, attemptId: strin
   const payment = await repo.findPayment(repo.client(), paymentId);
   if (!payment || payment.status === "PAID") return;
   await repo.markPaymentFailed(repo.client(), paymentId, reason);
-  await notify(payment.userId, "PAYMENT_FAILED", `${paymentId}:failed:${attemptId ?? reason}`, "Payment didn't go through", `Your payment of ${formatInr(payment.amountPaise)} for ${payment.plan.name} failed (${reason}). No access was charged for - you can retry from My Subscription.`);
+  await notify(payment.userId, "PAYMENT_FAILED", `${paymentId}:failed:${attemptId ?? reason}`, "Payment didn't go through", `Your payment of ${formatInr(payment.amountPaise)} for ${payment.plan.name} failed (${reason}). No access was charged for - you can retry from My Subscription.`, mySubscriptionLink("Retry the payment"));
 }
 
 /** The browser reports a failed attempt (Razorpay's payment.failed in checkout). Never overrides a PAID payment. */

@@ -100,6 +100,13 @@ export function hasUsedTrial(periods: PeriodLike[]): boolean {
 }
 
 /** Whole days left, rounded up ("1 day left" until it ends). */
+const IST_OFFSET_MS = 330 * 60_000;
+/** Calendar days in India from today to the day `endAt` falls on: 0 = it ends today, 1 = tomorrow. */
+export function istDaysUntil(endAt: Date, now: Date): number {
+  const istDay = (at: Date) => Math.floor((at.getTime() + IST_OFFSET_MS) / DAY_MS);
+  return istDay(endAt) - istDay(now);
+}
+
 export function daysLeft(endAt: Date | null, now: Date): number {
   if (!endAt || endAt <= now) return 0;
   return Math.ceil((endAt.getTime() - now.getTime()) / DAY_MS);

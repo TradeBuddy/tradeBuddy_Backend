@@ -7,6 +7,8 @@ import { signAuthToken } from "../utils/jwt.js";
 import * as userRepository from "../repositories/user.repository.js";
 import * as resetRepository from "../repositories/passwordReset.repository.js";
 import { sendMail } from "./mail.service.js";
+import { deliver } from "./notifications/userNotifier.js";
+import { passwordChangedMessage, passwordResetMessage } from "./notifications/messages.js";
 import { noteSessionCutoff } from "./sessionRevocation.js";
 import type { AuthResponse } from "../models/auth.model.js";
 
@@ -91,6 +93,8 @@ export async function requestPasswordReset(email: string, now = new Date()): Pro
   const row = await resetRepository.createToken({ userId: user.id, tokenHash: hashResetToken(token), expiresAt: new Date(now.getTime() + RESET_TTL_MINUTES * 60_000) });
   await resetRepository.retireOthers(user.id, row.id, now); // only the newest link works
   await sendMail({ to: user.email, ...resetEmail(user.name, resetLink(token)) });
+  // The same link on the account's verified WhatsApp number (the email above keeps its own wording).
+  void deliver(user, passwordResetMessage(resetLink(token), RESET_TTL_MINUTES), { email: false });
   logger.info({ userId: user.id }, "Password reset link sent");
   return "sent";
 }
@@ -106,12 +110,13 @@ export async function checkResetToken(token: string, now = new Date()): Promise<
   return row ? { valid: true, email: maskEmail(row.user.email) } : { valid: false };
 }
 
-async function setNewPassword(user: { id: string; email: string; name: string | null }, password: string, now: Date) {
+async function setNewPassword(user: { id: string; email: string; name: string | null; phone: string | null; phoneVerifiedAt: Date | null }, password: string, now: Date) {
   await userRepository.setPassword(user.id, await hashPassword(password), now);
   noteSessionCutoff(user.id, now);
   await resetRepository.retireOthers(user.id, null, now);
   // A heads-up to the owner; the change stands even if this email fails.
   void sendMail({ to: user.email, ...changedEmail(user.name) }).catch((error) => logger.warn({ error, userId: user.id }, "Couldn't send the password-changed email"));
+  void deliver(user, passwordChangedMessage(), { email: false });
 }
 
 /** Sets a new password from a reset link. The link is used up; every existing session is signed out. */

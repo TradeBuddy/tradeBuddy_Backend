@@ -9,6 +9,9 @@ import type { AuthResponse, RegisterInput } from "../models/auth.model.js";
 import * as userRepository from "../repositories/user.repository.js";
 import * as otpRepository from "../repositories/registrationOtp.repository.js";
 import { sendWhatsAppOtp, whatsappConfigured } from "./whatsapp.service.js";
+import * as subscriptionRepository from "../repositories/subscription.repository.js";
+import { deliver } from "./notifications/userNotifier.js";
+import { welcomeMessage } from "./notifications/messages.js";
 
 /**
  * Sign-up with a verified mobile number. Registering sends a 6-digit code to the number on WhatsApp; the account is
@@ -182,6 +185,12 @@ export async function resendRegistrationCode(verificationId: string, now = new D
 }
 
 /** Step 2: the code from WhatsApp. Right code -> the account is created (number marked verified) and signed in. */
+/** Registration done: a welcome by email and on the number just verified. Never holds up or fails the sign-up. */
+async function sendWelcome(user: { id: string; email: string; name: string | null; phone: string | null; phoneVerifiedAt: Date | null }) {
+  const settings = await subscriptionRepository.getSettings(subscriptionRepository.client()).catch(() => null);
+  await deliver(user, welcomeMessage({ phone: user.phone, trialDays: settings?.trialDays ?? 7 }));
+}
+
 export async function verifyRegistration(verificationId: string, code: string, now = new Date()): Promise<AuthResponse> {
   const row = await otpRepository.findById(verificationId);
   if (!row || row.completedAt || row.expiresAt <= now) throw sessionGone();
@@ -208,6 +217,7 @@ export async function verifyRegistration(verificationId: string, code: string, n
   const user = await otpRepository.complete(row, now);
   if (!user) throw sessionGone();
   logger.info({ userId: user.id }, "Registered with a WhatsApp-verified mobile number");
+  void sendWelcome(user);
 
   const token = signAuthToken({ userId: user.id, email: user.email, role: user.role });
   return { token, user: { id: user.id, email: user.email, name: user.name, role: user.role, hasAcknowledgedRisk: user.hasAcknowledgedRisk } };

@@ -200,7 +200,7 @@ export function markNoticesRead(db: Db, userId: string, now: Date) {
   return db.subscriptionNotification.updateMany({ where: { userId, readAt: null }, data: { readAt: now } });
 }
 export function findUser(db: Db, id: string) {
-  return db.user.findUnique({ where: { id }, select: { id: true, email: true, name: true, role: true, createdAt: true, tradeAlertPrefs: true } });
+  return db.user.findUnique({ where: { id }, select: { id: true, email: true, name: true, role: true, createdAt: true, tradeAlertPrefs: true, phone: true, phoneVerifiedAt: true } });
 }
 export function searchUsers(db: Db, q: string, take: number) {
   return db.user.findMany({

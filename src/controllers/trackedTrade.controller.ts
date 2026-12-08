@@ -7,6 +7,7 @@ import type { EnterTradeInput, ExitTradeInput, ListTradesQuery, LockTradeInput, 
 import * as trackedTradeService from "../services/trackedTrade.service.js";
 import { buildEndOfDayReport, buildReportCalendar, buildTradingReport, renderEndOfDayMarkdown } from "../services/endOfDayReport.service.js";
 import { withAutoPilotLevels } from "../services/autoPilot.service.js";
+import { confirmTradeRecorded } from "../services/notifications/tradeNotices.js";
 
 type Handler = (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void>;
 
@@ -39,7 +40,9 @@ export async function openTrade(req: AuthenticatedRequest, res: Response, next: 
       confirmChangedContracts: (req.body as LockTradeInput).confirmChangedContracts,
       confirmEntryMoved: (req.body as LockTradeInput).confirmEntryMoved,
     });
-    sendSuccess(res, trackedTradeService.toTradeDto(trade), "Trade is now being monitored", 201);
+    const dto = trackedTradeService.toTradeDto(trade);
+    sendSuccess(res, dto, "Trade is now being monitored", 201);
+    confirmTradeRecorded(userId(req), dto, "ENTRY");
   } catch (error) {
     next(error);
   }
@@ -47,7 +50,9 @@ export async function openTrade(req: AuthenticatedRequest, res: Response, next: 
 
 export const lockTrade = handle(async (req, res) => {
   const trade = await trackedTradeService.lockOpportunity(userId(req), req.body as LockTradeInput);
-  sendSuccess(res, trackedTradeService.toTradeDto(trade), "Locked - monitoring the original setup", 201);
+  const dto = trackedTradeService.toTradeDto(trade);
+  sendSuccess(res, dto, "Locked - monitoring the original setup", 201);
+  confirmTradeRecorded(userId(req), dto, "ENTRY"); // only when it was locked as already bought
 });
 
 export const listTrades = handle(async (req, res) => {
@@ -88,11 +93,15 @@ export const resumeTrade = handle(async (req, res) => {
 });
 
 export const enterTrade = handle(async (req, res) => {
-  sendSuccess(res, await trackedTradeService.enterTrade(userId(req), id(req), req.body as EnterTradeInput), "Marked as entered");
+  const dto = await trackedTradeService.enterTrade(userId(req), id(req), req.body as EnterTradeInput);
+  sendSuccess(res, dto, "Marked as entered");
+  confirmTradeRecorded(userId(req), dto, "ENTRY");
 });
 
 export const exitTrade = handle(async (req, res) => {
-  sendSuccess(res, await trackedTradeService.exitTrade(userId(req), id(req), req.body as ExitTradeInput), "Exit recorded");
+  const dto = await trackedTradeService.exitTrade(userId(req), id(req), req.body as ExitTradeInput);
+  sendSuccess(res, dto, "Exit recorded");
+  confirmTradeRecorded(userId(req), dto, "EXIT");
 });
 
 export const recordLegFill = handle(async (req, res) => {

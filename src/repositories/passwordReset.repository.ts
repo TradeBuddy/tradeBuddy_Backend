@@ -7,7 +7,7 @@ export function createToken(data: { userId: string; tokenHash: string; expiresAt
 }
 
 export function findByHash(tokenHash: string) {
-  return prisma.passwordResetToken.findUnique({ where: { tokenHash }, include: { user: { select: { id: true, email: true, name: true } } } });
+  return prisma.passwordResetToken.findUnique({ where: { tokenHash }, include: { user: { select: { id: true, email: true, name: true, phone: true, phoneVerifiedAt: true } } } });
 }
 
 /** The account's links created since `since`, newest first. */

@@ -61,19 +61,15 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-const whatsappWebSender: WhatsAppSender = async (message) => {
-  if (!env.whatsapp.enabled) {
-    if (env.isProduction) throw new WhatsAppNotConnectedError();
-    logger.info({ to: message.to, code: message.code }, "WhatsApp code not sent - WHATSAPP_WEB_ENABLED is off; here it is instead (development only)");
-    return;
-  }
+/** Sends `body` to `to` (E.164) from the linked account. Never logs the body: it can hold a code or a sign-in link. */
+async function sendFromLinkedAccount(to: string, body: string, what: string): Promise<void> {
   const transport = readyTransport();
   if (!transport) throw new WhatsAppNotConnectedError();
 
   let chat: { _serialized: string } | null;
   try {
     // Asks WhatsApp whether the number has an account - so a wrong number is caught here, not left waiting.
-    chat = await withTimeout(transport.getNumberId(message.to.replace(/^\+/, "")), SEND_TIMEOUT_MS);
+    chat = await withTimeout(transport.getNumberId(to.replace(/^\+/, "")), SEND_TIMEOUT_MS);
   } catch (error) {
     logger.error({ error: error instanceof Error ? error.message : String(error) }, "WhatsApp number lookup failed");
     throw new WhatsAppUnavailableError();
@@ -81,12 +77,20 @@ const whatsappWebSender: WhatsAppSender = async (message) => {
   if (!chat) throw new WhatsAppRecipientError();
 
   try {
-    await withTimeout(transport.sendMessage(chat._serialized, otpMessage(message.code)), SEND_TIMEOUT_MS);
+    await withTimeout(transport.sendMessage(chat._serialized, body), SEND_TIMEOUT_MS);
   } catch (error) {
-    // Never log the message itself: it holds the code.
-    logger.error({ error: error instanceof Error ? error.message : String(error) }, "WhatsApp code message failed");
+    logger.error({ error: error instanceof Error ? error.message : String(error) }, `WhatsApp ${what} failed`);
     throw new WhatsAppUnavailableError();
   }
+}
+
+const whatsappWebSender: WhatsAppSender = async (message) => {
+  if (!env.whatsapp.enabled) {
+    if (env.isProduction) throw new WhatsAppNotConnectedError();
+    logger.info({ to: message.to, code: message.code }, "WhatsApp code not sent - WHATSAPP_WEB_ENABLED is off; here it is instead (development only)");
+    return;
+  }
+  await sendFromLinkedAccount(message.to, otpMessage(message.code), "code message");
 };
 
 let sender: WhatsAppSender = whatsappWebSender;
@@ -96,4 +100,32 @@ export const sendWhatsAppOtp: WhatsAppSender = (message) => sender(message);
 /** Tests swap in a recorder; pass nothing to restore WhatsApp Web. */
 export function setWhatsAppSender(next?: WhatsAppSender) {
   sender = next ?? whatsappWebSender;
+}
+
+// --- any other message (notifications) -------------------------------------------------------------------------------
+
+export interface WhatsAppText {
+  /** E.164, e.g. +919876543210. */
+  to: string;
+  text: string;
+}
+
+export type WhatsAppTextSender = (message: WhatsAppText) => Promise<void>;
+
+const whatsappWebTextSender: WhatsAppTextSender = async (message) => {
+  if (!env.whatsapp.enabled) {
+    if (env.isProduction) throw new WhatsAppNotConnectedError();
+    logger.info({ to: message.to, text: message.text }, "WhatsApp message not sent - WHATSAPP_WEB_ENABLED is off; here it is instead (development only)");
+    return;
+  }
+  await sendFromLinkedAccount(message.to, message.text, "message");
+};
+
+let textSender: WhatsAppTextSender = whatsappWebTextSender;
+
+export const sendWhatsAppText: WhatsAppTextSender = (message) => textSender(message);
+
+/** Tests swap in a recorder; pass nothing to restore WhatsApp Web. */
+export function setWhatsAppTextSender(next?: WhatsAppTextSender) {
+  textSender = next ?? whatsappWebTextSender;
 }

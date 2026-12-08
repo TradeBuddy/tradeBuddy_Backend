@@ -158,6 +158,14 @@ export const env = {
     telegramBotToken: optionalEnv("TELEGRAM_BOT_TOKEN", "") || null,
     /** The bot's @username without the @ - builds the t.me/<bot>?start=<code> link that ties a chat to a user. */
     telegramBotUsername: optionalEnv("TELEGRAM_BOT_USERNAME", "").replace(/^@/, ""),
+    /**
+     * Account, billing and trade messages to the user (notifications/userNotifier.ts): by email (SMTP_URL) and on
+     * WhatsApp (the linked whatsapp-web.js account, to the user's verified number). Each can be switched off.
+     */
+    email: optionalEnv("NOTIFY_EMAIL", "true") !== "false",
+    whatsapp: optionalEnv("NOTIFY_WHATSAPP", "true") !== "false",
+    /** A message for every recorded buy / sell (auto-pilot ones too). Off when that is too chatty. */
+    tradeConfirmations: optionalEnv("NOTIFY_TRADE_CONFIRMATIONS", "true") !== "false",
   },
   /**
    * Morning Upstox login over Telegram (upstoxAutoLogin.service.ts). Off unless UPSTOX_AUTO_LOGIN_ENABLED=true -

@@ -2,9 +2,9 @@ import { env } from "../../config/env.js";
 import { logger } from "../../utils/logger.js";
 import { BadRequestError, ConflictError, NotFoundError } from "../../utils/errors.js";
 import * as repo from "../../repositories/subscription.repository.js";
-import { ALL_FEATURES, accessEndsAt, addDays, currentPeriod, daysLeft, hasUsedTrial, nextPaidStart, trialCarryOverMs, upcomingPeriods, type FeatureKey, type PeriodLike } from "./periods.js";
+import { ALL_FEATURES, accessEndsAt, addDays, currentPeriod, daysLeft, hasUsedTrial, istDaysUntil, nextPaidStart, trialCarryOverMs, upcomingPeriods, type FeatureKey, type PeriodLike } from "./periods.js";
 import { bestOffer, checkoutCouponChoices, couponProblem, priceQuote, type CheckoutCouponChoice, type CouponInput, type OfferInput, type Quote } from "./pricing.js";
-import { istDate, notify } from "./subscriptionNotices.service.js";
+import { choosePlanLink, istDate, istTime, mySubscriptionLink, notify, renewLink } from "./subscriptionNotices.service.js";
 
 type PeriodRow = Awaited<ReturnType<typeof repo.findPeriods>>[number];
 type PlanRow = NonNullable<Awaited<ReturnType<typeof repo.findPlan>>>;
@@ -180,7 +180,7 @@ export async function startTrial(userId: string, now = new Date()): Promise<Subs
     return created;
   });
   forgetAccess(userId);
-  await notify(userId, "TRIAL_STARTED", `${period.id}:started`, "Free trial started", `Your free trial is on until ${istDate(period.endAt)}. Every premium feature is included.`);
+  await notify(userId, "TRIAL_STARTED", `${period.id}:started`, "Free trial started", `Your free trial is on until ${istDate(period.endAt)}. Every premium feature is included. We'll remind you before it ends.`, mySubscriptionLink());
   return getStatus(userId, now);
 }
 
@@ -308,7 +308,7 @@ export async function cancel(userId: string, mode: CancelMode, reason: string | 
   });
   forgetAccess(userId);
   const message = mode === "IMMEDIATE" ? "Premium access has been stopped. Your settings, watchlist and history are kept." : `You keep premium access until ${istDate(changed.last.endAt)}. Nothing renews automatically.`;
-  await notify(userId, "CANCELLED", `${changed.last.id}:cancel:${mode}`, "Subscription cancelled", message);
+  await notify(userId, "CANCELLED", `${changed.last.id}:cancel:${mode}`, "Subscription cancelled", message, mySubscriptionLink());
   return getStatus(userId, now);
 }
 
@@ -326,7 +326,7 @@ export async function adminGrant(userId: string, input: { planId: string; days: 
     return created;
   });
   forgetAccess(userId);
-  await notify(userId, "ACCESS_GRANTED", `${period.id}:granted`, "Premium access added", `${period.plan.name} access was added to your account, until ${istDate(period.endAt)}.`);
+  await notify(userId, "ACCESS_GRANTED", `${period.id}:granted`, "Premium access added", `${period.plan.name} access was added to your account, until ${istDate(period.endAt)}.`, mySubscriptionLink());
   return period;
 }
 
@@ -342,7 +342,7 @@ export async function adminExtend(userId: string, input: { days: number; reason:
     return updated;
   });
   forgetAccess(userId);
-  await notify(userId, "ACCESS_GRANTED", `${period.id}:extended:${period.endAt.toISOString()}`, "Access extended", `Your premium access now runs until ${istDate(period.endAt)}.`);
+  await notify(userId, "ACCESS_GRANTED", `${period.id}:extended:${period.endAt.toISOString()}`, "Access extended", `Your premium access now runs until ${istDate(period.endAt)}.`, mySubscriptionLink());
   return period;
 }
 
@@ -362,26 +362,52 @@ export async function runSubscriptionSweep(now = new Date()): Promise<{ expired:
     if (currentPeriod(periods as unknown as PeriodLike[], now)) continue;
     const last = lapsed.filter((period) => period.userId === userId).reduce((a, b) => (a.endAt > b.endAt ? a : b));
     const trial = last.source === "TRIAL";
-    await notify(userId, "EXPIRED", `${last.id}:expired`, trial ? "Free trial ended" : "Subscription expired", trial ? "Your free trial has ended. Choose a plan to keep using the Radar and premium tools - your settings and history are kept." : "Your premium access has ended. Renew any time - your settings, watchlist and history are kept.");
+    await notify(
+      userId,
+      "EXPIRED",
+      `${last.id}:expired`,
+      trial ? "Free trial ended" : `Your ${last.plan.name} plan has expired`,
+      trial
+        ? "Your free trial has ended. Choose a plan to keep using the Radar and premium tools - your settings and history are kept."
+        : `Your ${last.plan.name} plan ended on ${istDate(last.endAt)}. Renew any time - your settings, watchlist and history are kept.`,
+      trial ? choosePlanLink() : renewLink(last.plan)
+    );
   }
 
-  // 2. Reminders before the end of access (only for the end of the chain - not a period a renewal follows).
-  const maxDays = Math.max(settings.trialReminderDays, ...settings.paidReminderDays, 0);
+  // 2. Reminders before the end of access (only for the end of the chain - not a period a renewal follows), on the
+  // configured days before the expiry date (IST calendar days; 0 = on the expiry date itself). Each is sent once.
+  const maxDays = Math.max(...settings.trialReminderDays, ...settings.paidReminderDays, 0);
   let reminders = 0;
-  const ending = await repo.findPeriodsEndingBetween(db, now, addDays(now, maxDays));
+  const ending = await repo.findPeriodsEndingBetween(db, now, addDays(now, maxDays + 1));
   for (const period of ending) {
     if (!period.renewalReminders) continue;
     const periods = await repo.findPeriods(db, period.userId);
     const chainEnd = accessEndsAt(periods as unknown as PeriodLike[], now);
     if (!chainEnd || chainEnd.getTime() !== period.endAt.getTime()) continue;
-    const left = daysLeft(period.endAt, now);
-    if (period.source === "TRIAL") {
-      if (left <= settings.trialReminderDays && (await notify(period.userId, "TRIAL_ENDING", `${period.id}:trial-ending`, "Free trial ending soon", `Your free trial ends on ${istDate(period.endAt)}. Pick a plan to keep premium access without a break.`))) reminders++;
-      continue;
-    }
-    // The tightest reminder due now (1 before 3 before 7), each sent once.
-    const due = [...settings.paidReminderDays].sort((a, b) => a - b).find((day) => left <= day);
-    if (due !== undefined && (await notify(period.userId, "RENEWAL_REMINDER", `${period.id}:remind:${due}`, `Subscription ends in ${left} day${left === 1 ? "" : "s"}`, `Your ${period.plan.name} plan ends on ${istDate(period.endAt)}. Renew now - the new period starts when this one ends, so no days are lost.`))) reminders++;
+    const left = istDaysUntil(period.endAt, now);
+    const trial = period.source === "TRIAL";
+    // The tightest reminder due now (0 before 1 before 3 ...), each sent once.
+    const due = [...(trial ? settings.trialReminderDays : settings.paidReminderDays)].sort((a, b) => a - b).find((day) => left <= day);
+    if (due === undefined) continue;
+    const when = left <= 0 ? `today at ${istTime(period.endAt)}` : left === 1 ? `tomorrow (${istDate(period.endAt)})` : `on ${istDate(period.endAt)}`;
+    const sent = trial
+      ? await notify(
+          period.userId,
+          "TRIAL_ENDING",
+          `${period.id}:trial-ending:${due}`,
+          left <= 0 ? "Your free trial ends today" : `Your free trial ends in ${left} day${left === 1 ? "" : "s"}`,
+          `Your free trial ends ${when}. Choose a plan to keep the Radar and every premium tool without a break - your settings and history stay as they are.`,
+          choosePlanLink()
+        )
+      : await notify(
+          period.userId,
+          "RENEWAL_REMINDER",
+          `${period.id}:remind:${due}`,
+          left <= 0 ? `Your ${period.plan.name} plan ends today` : `Your ${period.plan.name} plan ends in ${left} day${left === 1 ? "" : "s"}`,
+          `Your ${period.plan.name} plan ends ${when}. Renew now - the new period starts when this one ends, so no days are lost.`,
+          renewLink(period.plan)
+        );
+    if (sent) reminders++;
   }
 
   // 3. Orders never paid: the placeholder period is dropped and the payment marked abandoned.

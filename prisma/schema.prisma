@@ -1074,7 +1074,8 @@ model SubscriptionSettings {
   taxBps            Int      @default(1800)
   taxLabel          String   @default("GST")
   allowStacking     Boolean  @default(false)
-  trialReminderDays Int      @default(2)
+  /// Days before the free trial's expiry date to remind on (IST calendar days; 0 = on the expiry date).
+  trialReminderDays Int[]    @default([3, 1, 0])
   paidReminderDays  Int[]    @default([7, 3, 1])
   businessName      String   @default("TradeBuddy")
   businessGstin     String?

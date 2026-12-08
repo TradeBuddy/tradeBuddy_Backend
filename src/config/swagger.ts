@@ -56,6 +56,26 @@ export const openApiDocument = {
           user: { $ref: "#/components/schemas/AuthenticatedUser" },
         },
       },
+      PinChallenge: {
+        type: "object",
+        description: "The password was right and the account has a PIN: send pinToken with the PIN to /auth/login/pin. Not a session.",
+        properties: {
+          pinRequired: { type: "boolean", enum: [true] },
+          pinToken: { type: "string", description: "Valid for 5 minutes" },
+          pinLength: { type: "integer", example: 4 },
+          expiresAt: { type: "string", format: "date-time" },
+          user: { type: "object", properties: { name: { type: "string", nullable: true }, email: { type: "string", format: "email" } } },
+        },
+      },
+      PinStatus: {
+        type: "object",
+        properties: {
+          pinSet: { type: "boolean" },
+          pinSetAt: { type: "string", format: "date-time", nullable: true },
+          pinLength: { type: "integer", example: 4 },
+          lockedUntil: { type: "string", format: "date-time", nullable: true, description: "Set while too many wrong PINs keep it locked" },
+        },
+      },
       RegisterInput: {
         type: "object",
         required: ["email", "password"],
@@ -431,12 +451,52 @@ export const openApiDocument = {
         },
         responses: {
           "200": {
-            description: "Logged in successfully",
+            description: "A session (AuthResponse), or - when the account has a sign-in PIN - a PinChallenge for /auth/login/pin",
             content: {
-              "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } },
+              "application/json": { schema: { oneOf: [{ $ref: "#/components/schemas/AuthResponse" }, { $ref: "#/components/schemas/PinChallenge" }] } },
             },
           },
           "401": { description: "Invalid credentials", content: errorContent() },
+        },
+      },
+    },
+    "/api/v1/auth/login/pin": {
+      post: {
+        tags: ["Auth"],
+        summary: "Finish signing in with the 4-digit PIN (after /auth/login answered pinRequired)",
+        description: "5 wrong PINs in a row lock the PIN for 15 minutes. A forgotten PIN is recovered by resetting the password, which clears it.",
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", required: ["pinToken", "pin"], properties: { pinToken: { type: "string" }, pin: { type: "string", pattern: "^\\d{4}$" } } } } },
+        },
+        responses: {
+          "200": { description: "Logged in successfully", content: { "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } } } },
+          "400": { description: "The PIN isn't 4 digits", content: errorContent() },
+          "401": { description: "INVALID_PIN (details.attemptsLeft), or PIN_CHALLENGE_EXPIRED - sign in with the password again", content: errorContent() },
+          "429": { description: "PIN_LOCKED (details.lockedUntil, retryAfterSeconds), or RATE_LIMITED", content: errorContent() },
+        },
+      },
+    },
+    "/api/v1/auth/pin": {
+      get: {
+        tags: ["Auth"], summary: "Whether this account has a sign-in PIN", security: [{ bearerAuth: [] }],
+        responses: {
+          "200": { description: "PIN status", content: { "application/json": { schema: { $ref: "#/components/schemas/PinStatus" } } } },
+          "401": { description: "Missing or invalid token", content: errorContent() },
+        },
+      },
+      post: {
+        tags: ["Auth"], summary: "Set the sign-in PIN, or change it (currentPin required once one is set)", security: [{ bearerAuth: [] }],
+        description: "Refuses easy PINs (one digit repeated, or a run like 1234 / 4321). Wrong current PINs count towards the same 5-try lock as signing in.",
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", required: ["pin"], properties: { pin: { type: "string", pattern: "^\\d{4}$" }, currentPin: { type: "string", pattern: "^\\d{4}$" } } } } },
+        },
+        responses: {
+          "200": { description: "PIN set or changed", content: { "application/json": { schema: { $ref: "#/components/schemas/PinStatus" } } } },
+          "400": { description: "Weak or malformed PIN, current PIN missing, or INVALID_PIN (wrong current PIN; details.attemptsLeft)", content: errorContent() },
+          "401": { description: "Missing or invalid token", content: errorContent() },
+          "429": { description: "PIN_LOCKED, or RATE_LIMITED", content: errorContent() },
         },
       },
     },

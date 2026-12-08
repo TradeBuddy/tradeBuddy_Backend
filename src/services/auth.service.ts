@@ -8,6 +8,7 @@ import type { AuthResponse, LoginInput, RegisterInput, UpdatePreferencesInput } 
 import type { User } from "@prisma/client";
 import * as userRepository from "../repositories/user.repository.js";
 import type { AuthTokenPayload } from "../utils/jwt.js";
+import { pinChallengeFor, type PinChallenge } from "./pin.service.js";
 
 export async function register(input: RegisterInput): Promise<AuthResponse> {
   try {
@@ -33,7 +34,8 @@ export async function register(input: RegisterInput): Promise<AuthResponse> {
   }
 }
 
-export async function login(input: LoginInput): Promise<AuthResponse> {
+/** The password step of signing in: a session, or - when the account has a PIN - a challenge for the PIN step. */
+export async function login(input: LoginInput): Promise<AuthResponse | PinChallenge> {
   try {
     const user = await userRepository.findByEmail(input.email);
 
@@ -46,6 +48,8 @@ export async function login(input: LoginInput): Promise<AuthResponse> {
     if (!isValidPassword) {
       throw new UnauthorizedError("Invalid email or password");
     }
+
+    if (user.pinHash) return pinChallengeFor(user);
 
     const token = signAuthToken({ userId: user.id, email: user.email, role: user.role });
 

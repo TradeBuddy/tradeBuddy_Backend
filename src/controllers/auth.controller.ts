@@ -7,6 +7,7 @@ import { mailConfigured } from "../services/mail.service.js";
 import type { LoginInput, RegisterInput, UpdatePreferencesInput } from "../models/auth.model.js";
 import * as authService from "../services/auth.service.js";
 import * as passwordReset from "../services/passwordReset.service.js";
+import * as pinService from "../services/pin.service.js";
 import { logger } from "../utils/logger.js";
 
 export async function register(req: Request, res: Response, next: NextFunction) {
@@ -26,6 +27,7 @@ export async function login(req: Request, res: Response, next: NextFunction) {
     const input = req.body as LoginInput;
     const result = await authService.login(input);
 
+    if ("pinRequired" in result) return sendSuccess(res, result, "Enter your PIN to finish signing in");
     return sendSuccess(res, result, "Logged in successfully");
   } catch (error) {
     next(error);
@@ -115,6 +117,37 @@ export async function changePassword(req: AuthenticatedRequest, res: Response, n
   try {
     const { currentPassword, newPassword } = req.body as { currentPassword: string; newPassword: string };
     return sendSuccess(res, await passwordReset.changePassword(req.user!.userId, currentPassword, newPassword), "Password changed");
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
+
+/** Step 2 of signing in for an account with a PIN. */
+export async function loginWithPin(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { pinToken, pin } = req.body as { pinToken: string; pin: string };
+    return sendSuccess(res, await pinService.completePinLogin(pinToken, pin), "Logged in successfully");
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
+
+export async function getPinStatus(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    return sendSuccess(res, await pinService.pinStatus(req.user!.userId), "PIN status");
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
+
+export async function setPin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const { pin, currentPin } = req.body as { pin: string; currentPin?: string };
+    const status = await pinService.setPin(req.user!.userId, pin, currentPin);
+    return sendSuccess(res, status, currentPin ? "PIN changed" : "PIN set");
   } catch (error) {
     next(error);
     return;

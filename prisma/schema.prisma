@@ -132,6 +132,13 @@ model User {
   passwordHash String
   /// When the password last changed (reset or change). Sessions issued before this are refused - see sessionRevocation.ts.
   passwordChangedAt DateTime?
+  /// bcrypt hash of the 4-digit sign-in PIN, asked for after the password at every sign-in. Null = not set yet (the
+  /// panel asks for one). Cleared by a password reset - that is how a forgotten PIN is recovered. See pin.service.ts.
+  pinHash           String?
+  pinSetAt          DateTime?
+  /// Wrong PINs in a row (sign-in or change); at PIN_MAX_ATTEMPTS the PIN locks until pinLockedUntil.
+  pinFailedAttempts Int       @default(0)
+  pinLockedUntil    DateTime?
   name         String?
   role         Role     @default(USER)
   createdAt    DateTime @default(now())

@@ -11,6 +11,10 @@ export const loginSchema = z.object({
   password: z.string().min(1),
 });
 
+const pinDigits = z.string().regex(/^\d{4}$/, "The PIN is 4 digits");
+export const pinLoginSchema = z.object({ pinToken: z.string().min(20).max(2000), pin: pinDigits });
+export const setPinSchema = z.object({ pin: pinDigits, currentPin: pinDigits.optional() });
+
 const newPassword = z.string().min(8, "Password must be at least 8 characters").max(200);
 const resetToken = z.string().min(20).max(200);
 

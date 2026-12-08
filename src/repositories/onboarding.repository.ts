@@ -6,7 +6,7 @@ export async function findUserState(userId: string) {
   try {
     return await prisma.user.findUnique({
       where: { id: userId },
-      select: { onboardingStatus: true, onboardingStep: true, settingsCompleted: true },
+      select: { onboardingStatus: true, onboardingStep: true, settingsCompleted: true, pinHash: true },
     });
   } catch (error) { logger.error({ error, userId }, "Failed to fetch onboarding state"); throw new DatabaseError("Failed to fetch onboarding state"); }
 }

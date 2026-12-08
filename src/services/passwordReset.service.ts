@@ -119,6 +119,8 @@ export async function resetPassword(token: string, password: string, now = new D
   const row = await liveToken(token, now);
   if (!row || !(await resetRepository.claim(row.id, now))) throw new BadRequestError(LINK_INVALID_MESSAGE);
   await setNewPassword(row.user, password, now);
+  // Resetting the password is also how a forgotten PIN is recovered: the PIN goes, and a new one is set after sign-in.
+  await userRepository.clearPin(row.userId);
   logger.info({ userId: row.userId }, "Password reset with a link");
 }
 

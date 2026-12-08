@@ -37,17 +37,23 @@ async function dto(userId: string) {
   let state = await onboardingRepository.findUserState(userId);
   if (!state) throw new NotFoundError("User not found");
   const planChosen = await hasPlan(userId);
+  const pinSet = Boolean(state.pinHash);
   // Users have no Upstox step - live data comes from the central (admin) account. The plan step is done once a
   // trial or plan is active (or isn't needed); a user still parked on the old UPSTOX_CONNECTION step moves on too.
   if ((state.onboardingStep === "SUBSCRIPTION" && planChosen) || state.onboardingStep === "UPSTOX_CONNECTION") {
     await onboardingRepository.updateUserState(userId, { onboardingStep: "SETTINGS" });
     state = await onboardingRepository.findUserState(userId);
   }
+  const onboardingStep =
+    state!.onboardingStatus === "IN_PROGRESS" && state!.onboardingStep !== "WELCOME" && !pinSet
+      ? ("SECURITY_PIN" as const)
+      : state!.onboardingStep;
   const connection = await connectionRepository.findActiveByUserId(userId);
   const centralLiveData = (await getCentralStatus()).connected;
   return {
     onboardingStatus: state!.onboardingStatus,
-    onboardingStep: state!.onboardingStep,
+    onboardingStep,
+    pinSet,
     upstoxConnectionStatus: connection?.status ?? "NOT_CONNECTED",
     /** The central Upstox account is connected, so this user gets live data without connecting their own. */
     centralLiveData,

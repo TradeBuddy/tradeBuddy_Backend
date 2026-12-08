@@ -132,3 +132,49 @@ export async function setPassword(id: string, passwordHash: string, changedAt: D
     throw new DatabaseError("Failed to update password");
   }
 }
+
+/** Sets (or replaces) the sign-in PIN and clears any wrong-PIN count or lock. */
+export async function setPin(id: string, pinHash: string, setAt: Date): Promise<User> {
+  try {
+    return await prisma.user.update({ where: { id }, data: { pinHash, pinSetAt: setAt, pinFailedAttempts: 0, pinLockedUntil: null } });
+  } catch (error) {
+    logger.error({ error, id }, "Failed to set PIN");
+    throw new DatabaseError("Failed to save the PIN");
+  }
+}
+
+/** Removes the PIN (a password reset) - the panel then asks for a new one. */
+export async function clearPin(id: string): Promise<void> {
+  try {
+    await prisma.user.update({ where: { id }, data: { pinHash: null, pinSetAt: null, pinFailedAttempts: 0, pinLockedUntil: null } });
+  } catch (error) {
+    logger.error({ error, id }, "Failed to clear PIN");
+    throw new DatabaseError("Failed to clear the PIN");
+  }
+}
+
+/**
+ * Counts one wrong PIN (atomically, so parallel guesses all count). On reaching `maxAttempts` the PIN locks until
+ * `lockUntil` and the count starts again. Returns the new count and the lock, if any.
+ */
+export async function recordPinFailure(id: string, maxAttempts: number, lockUntil: Date): Promise<{ attempts: number; lockedUntil: Date | null }> {
+  try {
+    const { pinFailedAttempts } = await prisma.user.update({ where: { id }, data: { pinFailedAttempts: { increment: 1 } }, select: { pinFailedAttempts: true } });
+    if (pinFailedAttempts < maxAttempts) return { attempts: pinFailedAttempts, lockedUntil: null };
+    await prisma.user.update({ where: { id }, data: { pinFailedAttempts: 0, pinLockedUntil: lockUntil } });
+    return { attempts: pinFailedAttempts, lockedUntil: lockUntil };
+  } catch (error) {
+    logger.error({ error, id }, "Failed to record a wrong PIN");
+    throw new DatabaseError("Failed to check the PIN");
+  }
+}
+
+/** A right PIN: the wrong-PIN count starts again. */
+export async function clearPinFailures(id: string): Promise<void> {
+  try {
+    await prisma.user.update({ where: { id }, data: { pinFailedAttempts: 0, pinLockedUntil: null } });
+  } catch (error) {
+    logger.error({ error, id }, "Failed to reset the wrong-PIN count");
+    throw new DatabaseError("Failed to check the PIN");
+  }
+}

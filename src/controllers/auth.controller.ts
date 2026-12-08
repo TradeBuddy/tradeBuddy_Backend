@@ -7,15 +7,37 @@ import { mailConfigured } from "../services/mail.service.js";
 import type { LoginInput, RegisterInput, UpdatePreferencesInput } from "../models/auth.model.js";
 import * as authService from "../services/auth.service.js";
 import * as passwordReset from "../services/passwordReset.service.js";
+import * as registrationOtp from "../services/registrationOtp.service.js";
 import * as pinService from "../services/pin.service.js";
 import { logger } from "../utils/logger.js";
 
+/** Step 1: sends the WhatsApp code. No account yet - 202 with what the code screen needs. */
 export async function register(req: Request, res: Response, next: NextFunction) {
   try {
-    const input = req.body as RegisterInput;
-    const result = await authService.register(input);
+    const result = await registrationOtp.startRegistration(req.body as RegisterInput);
+    return sendSuccess(res, result, "We've sent a verification code to your WhatsApp", 202);
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
 
+/** Step 2: the right code creates the account and signs in (201, same shape as login). */
+export async function verifyRegistration(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { verificationId, code } = req.body as { verificationId: string; code: string };
+    const result = await registrationOtp.verifyRegistration(verificationId, code);
     return sendSuccess(res, result, "Registered successfully", 201);
+  } catch (error) {
+    next(error);
+    return;
+  }
+}
+
+export async function resendRegistrationCode(req: Request, res: Response, next: NextFunction) {
+  try {
+    const result = await registrationOtp.resendRegistrationCode((req.body as { verificationId: string }).verificationId);
+    return sendSuccess(res, result, "We've sent a new code to your WhatsApp");
   } catch (error) {
     next(error);
     return;

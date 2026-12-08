@@ -16,6 +16,7 @@ import * as connectionService from "./services/connection.service.js";
 import * as autoPilot from "./services/autoPilot.service.js";
 import * as radarSignals from "./services/radarSignals.service.js";
 import { startUpstoxAutoLogin, stopUpstoxAutoLogin } from "./services/upstoxAutoLogin.service.js";
+import { startWhatsAppWeb, stopWhatsAppWeb } from "./integrations/whatsappWeb/whatsappWeb.client.js";
 import { startEndOfDayReportScheduler, stopEndOfDayReportScheduler } from "./services/endOfDayReport.service.js";
 import * as connectionRepository from "./repositories/connection.repository.js";
 import * as centralAccounts from "./services/centralAccounts.service.js";
@@ -114,6 +115,10 @@ async function main(): Promise<void> {
   // Morning Upstox login over Telegram (bot asks for the OTP) - a no-op unless
   // UPSTOX_AUTO_LOGIN_ENABLED=true. Runs before the 08:00 Access Token Request.
   startUpstoxAutoLogin();
+
+  // WhatsApp Web session that sends sign-up codes - a no-op unless WHATSAPP_WEB_ENABLED=true. Starts in the
+  // background (Chrome takes a few seconds); until it is ready, sign-up answers "try again in a few minutes".
+  void startWhatsAppWeb();
 
   // Paper auto-pilot - a no-op unless AUTO_PILOT_ENABLED=true (and then only for
   // users who opted in). PAPER mode only: it never places a broker order.
@@ -408,6 +413,8 @@ async function main(): Promise<void> {
     stopStallWatch();
     connectionService.stopTokenRequestScheduler();
     await stopUpstoxAutoLogin();
+    // Closes its Chrome so no orphan browser holds the session folder; the login stays saved.
+    await stopWhatsAppWeb();
     autoPilot.stopAutoPilot();
     radarSignals.stopRadarSignals();
     stopEndOfDayReportScheduler();

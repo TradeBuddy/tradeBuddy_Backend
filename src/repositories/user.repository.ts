@@ -12,6 +12,15 @@ export async function findByEmail(email: string): Promise<User | null> {
   }
 }
 
+export async function findByPhone(phone: string): Promise<User | null> {
+  try {
+    return await prisma.user.findUnique({ where: { phone } });
+  } catch (error) {
+    logger.error({ error }, "Failed to find user by phone");
+    throw new DatabaseError("Failed to fetch user");
+  }
+}
+
 export async function findById(id: string): Promise<User | null> {
   try {
     return await prisma.user.findUnique({ where: { id } });

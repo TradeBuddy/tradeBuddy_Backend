@@ -1,10 +1,34 @@
 import { z } from "zod";
 
+/**
+ * A mobile number in international form. Spaces, dashes, dots and brackets are dropped; the result must be E.164
+ * (+, country code, up to 15 digits). Indian numbers (+91) must be 10 digits starting 6-9.
+ */
+export const mobileNumber = z
+  .string()
+  .trim()
+  .transform((value) => value.replace(/[\s\-().]/g, "").replace(/^00/, "+"))
+  .superRefine((value, ctx) => {
+    if (value.startsWith("+91")) {
+      if (!/^\+91[6-9]\d{9}$/.test(value)) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Enter a valid 10-digit Indian mobile number" });
+    } else if (!/^\+[1-9]\d{7,14}$/.test(value)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Enter a valid mobile number with its country code" });
+    }
+  });
+
 export const registerSchema = z.object({
   email: z.string().email(),
-  password: z.string().min(8, "Password must be at least 8 characters"),
-  name: z.string().min(1).optional(),
+  password: z.string().min(8, "Password must be at least 8 characters").max(200),
+  name: z.string().trim().max(100).optional().transform((value) => value || undefined),
+  phone: mobileNumber,
 });
+
+const verificationId = z.string().min(16).max(64);
+export const registerVerifySchema = z.object({
+  verificationId,
+  code: z.string().trim().regex(/^\d{6}$/, "Enter the 6-digit code"),
+});
+export const registerResendSchema = z.object({ verificationId });
 
 export const loginSchema = z.object({
   email: z.string().email(),

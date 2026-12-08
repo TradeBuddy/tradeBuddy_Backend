@@ -140,6 +140,9 @@ model User {
   pinFailedAttempts Int       @default(0)
   pinLockedUntil    DateTime?
   name         String?
+  /// Mobile number in E.164 (+919876543210), verified by a WhatsApp code at registration. Null for accounts made before that.
+  phone           String?   @unique
+  phoneVerifiedAt DateTime?
   role         Role     @default(USER)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -1712,4 +1715,30 @@ model OptionsRadarSignal {
   @@index([tradeDate, symbol, experiment])
   @@index([status])
   @@index([hidden])
+}
+
+/// A sign-up waiting for its WhatsApp code (registrationOtp.service.ts). The account is only created once the code is
+/// entered; until then the details live here. Only an HMAC of the code is stored. The id is random and unguessable.
+model RegistrationOtp {
+  id            String    @id
+  email         String
+  phone         String
+  name          String?
+  passwordHash  String
+  codeHash      String
+  /// Wrong guesses at the current code (reset when a new code is sent).
+  attempts      Int       @default(0)
+  /// Codes sent for this sign-up, the first one included.
+  sendCount     Int       @default(1)
+  lastSentAt    DateTime
+  /// When the current code stops working.
+  codeExpiresAt DateTime
+  /// When this whole sign-up attempt lapses (the user starts again after this).
+  expiresAt     DateTime
+  completedAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([phone, createdAt])
+  @@index([email])
+  @@index([expiresAt])
 }

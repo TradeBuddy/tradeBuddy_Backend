@@ -45,3 +45,7 @@ audit/
 *.xlsx
 TRADEBUDDY_CLIENT_MEETING_SIMPLE_GUIDE.md
 rulebook-mapping.md
+
+# whatsapp-web.js (WhatsApp Web page cache; the linked session lives under storage/)
+.wwebjs_cache/
+.wwebjs_auth/

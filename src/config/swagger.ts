@@ -78,11 +78,24 @@ export const openApiDocument = {
       },
       RegisterInput: {
         type: "object",
-        required: ["email", "password"],
+        required: ["email", "password", "phone"],
         properties: {
           email: { type: "string", format: "email" },
           password: { type: "string", minLength: 8 },
           name: { type: "string" },
+          phone: { type: "string", example: "+919876543210", description: "Mobile number with country code; the code is sent to it on WhatsApp" },
+        },
+      },
+      RegistrationChallenge: {
+        type: "object",
+        properties: {
+          verificationId: { type: "string" },
+          phone: { type: "string", example: "+91 ******3210" },
+          channel: { type: "string", enum: ["whatsapp"] },
+          codeLength: { type: "integer", example: 6 },
+          codeExpiresAt: { type: "string", format: "date-time" },
+          resendAvailableAt: { type: "string", format: "date-time", nullable: true },
+          resendsLeft: { type: "integer" },
         },
       },
       LoginInput: {
@@ -402,21 +415,45 @@ export const openApiDocument = {
     "/api/v1/auth/register": {
       post: {
         tags: ["Auth"],
-        summary: "Register a new user",
+        summary: "Start sign-up: sends a 6-digit code to the mobile number on WhatsApp (no account yet)",
+        requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/RegisterInput" } } } },
+        responses: {
+          "202": { description: "Code sent", content: { "application/json": { schema: { $ref: "#/components/schemas/RegistrationChallenge" } } } },
+          "409": { description: "Email or mobile number already registered", content: errorContent() },
+          "422": { description: "WhatsApp message couldn't be delivered to that number", content: errorContent() },
+          "429": { description: "Too many codes for this number (OTP_PHONE_LIMIT, OTP_RESEND_COOLDOWN) or this IP", content: errorContent() },
+        },
+      },
+    },
+    "/api/v1/auth/register/verify": {
+      post: {
+        tags: ["Auth"],
+        summary: "Finish sign-up with the WhatsApp code - creates the account and signs in",
         requestBody: {
           required: true,
-          content: {
-            "application/json": { schema: { $ref: "#/components/schemas/RegisterInput" } },
-          },
+          content: { "application/json": { schema: { type: "object", required: ["verificationId", "code"], properties: { verificationId: { type: "string" }, code: { type: "string", example: "123456" } } } } },
         },
         responses: {
-          "201": {
-            description: "Registered successfully",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } },
-            },
-          },
-          "409": { description: "Email already registered", content: errorContent() },
+          "201": { description: "Registered successfully", content: { "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } } } },
+          "400": { description: "OTP_INVALID (details.attemptsLeft) or OTP_EXPIRED", content: errorContent() },
+          "409": { description: "Email or number taken meanwhile", content: errorContent() },
+          "410": { description: "REGISTRATION_EXPIRED - start again", content: errorContent() },
+          "429": { description: "OTP_ATTEMPTS_EXCEEDED - ask for a new code", content: errorContent() },
+        },
+      },
+    },
+    "/api/v1/auth/register/resend": {
+      post: {
+        tags: ["Auth"],
+        summary: "Send a new WhatsApp code (the previous one stops working)",
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", required: ["verificationId"], properties: { verificationId: { type: "string" } } } } },
+        },
+        responses: {
+          "200": { description: "New code sent", content: { "application/json": { schema: { $ref: "#/components/schemas/RegistrationChallenge" } } } },
+          "410": { description: "REGISTRATION_EXPIRED - start again", content: errorContent() },
+          "429": { description: "OTP_RESEND_COOLDOWN (details.retryAfterSeconds), OTP_RESEND_LIMIT or OTP_PHONE_LIMIT", content: errorContent() },
         },
       },
     },

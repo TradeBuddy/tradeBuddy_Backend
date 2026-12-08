@@ -1,38 +1,16 @@
 import { logger } from "../utils/logger.js";
 import { env } from "../config/env.js";
-import { ConflictError, UnauthorizedError } from "../utils/errors.js";
-import { hashPassword, verifyPassword } from "../utils/password.js";
+import { UnauthorizedError } from "../utils/errors.js";
+import { verifyPassword } from "../utils/password.js";
 import { signAuthToken, verifyAuthTokenAllowExpired } from "../utils/jwt.js";
 import { isSessionRevoked } from "./sessionRevocation.js";
-import type { AuthResponse, LoginInput, RegisterInput, UpdatePreferencesInput } from "../models/auth.model.js";
+import type { AuthResponse, LoginInput, UpdatePreferencesInput } from "../models/auth.model.js";
 import type { User } from "@prisma/client";
 import * as userRepository from "../repositories/user.repository.js";
 import type { AuthTokenPayload } from "../utils/jwt.js";
 import { pinChallengeFor, type PinChallenge } from "./pin.service.js";
 
-export async function register(input: RegisterInput): Promise<AuthResponse> {
-  try {
-    const existingUser = await userRepository.findByEmail(input.email);
-
-    if (existingUser) {
-      throw new ConflictError("An account with this email already exists");
-    }
-
-    const passwordHash = await hashPassword(input.password);
-    const user = await userRepository.create({
-      email: input.email,
-      passwordHash,
-      name: input.name,
-    });
-
-    const token = signAuthToken({ userId: user.id, email: user.email, role: user.role });
-
-    return { token, user: { id: user.id, email: user.email, name: user.name, role: user.role, hasAcknowledgedRisk: user.hasAcknowledgedRisk } };
-  } catch (error) {
-    logger.error({ error, email: input.email }, "Failed to register user");
-    throw error;
-  }
-}
+// Sign-up lives in registrationOtp.service.ts: the account is only created once the mobile number is verified.
 
 /** The password step of signing in: a session, or - when the account has a PIN - a challenge for the PIN step. */
 export async function login(input: LoginInput): Promise<AuthResponse | PinChallenge> {

@@ -1,5 +1,6 @@
 import { Router } from "express";
 import * as adminController from "../controllers/admin.controller.js";
+import * as whatsappAdmin from "../controllers/whatsappAdmin.controller.js";
 import { authMiddleware } from "../middleware/auth.middleware.js";
 import { adminMiddleware } from "../middleware/admin.middleware.js";
 import { validate } from "../middleware/validation.middleware.js";
@@ -26,6 +27,11 @@ router.post("/snapshots/evaluate-batch", adminController.evaluateBatchSnapshots)
 
 // PRD §27: Admin Performance Metrics & Analytics
 router.get("/analytics/performance", adminController.getPerformanceMetrics);
+
+// The WhatsApp account that sends sign-up codes (whatsapp-web.js): state, QR code to link it, reconnect, unlink.
+router.get("/whatsapp", whatsappAdmin.getWhatsAppStatus);
+router.post("/whatsapp/restart", whatsappAdmin.restartWhatsApp);
+router.post("/whatsapp/relink", whatsappAdmin.relinkWhatsApp);
 
 // Live user-management panel (admin CCTV).
 router.get("/users/live", adminController.getLiveUsers);

@@ -38,6 +38,20 @@ export const env = {
     from: optionalEnv("MAIL_FROM", ""),
   },
 
+  // Sign-up codes go out on WhatsApp from a linked WhatsApp account, through whatsapp-web.js (WhatsApp Web running in
+  // a headless Chrome inside this server) - no SMS gateway and no Meta Cloud API. Link the account once by scanning
+  // the QR code (Admin > WhatsApp, or the server log); the login is kept in WHATSAPP_WEB_SESSION_DIR.
+  // Off: in development the code is written to the server log instead; in production sign-up can't send it.
+  whatsapp: {
+    enabled: optionalEnv("WHATSAPP_WEB_ENABLED", "false") === "true",
+    /** Where the linked login is kept (holds the account's credentials - keep it private, out of git). */
+    sessionDir: optionalEnv("WHATSAPP_WEB_SESSION_DIR", "storage/whatsapp-web"),
+    /** Chrome/Chromium to drive. Blank = the one Puppeteer installed (npx puppeteer browsers install chrome). */
+    chromePath: optionalEnv("WHATSAPP_WEB_CHROME_PATH", ""),
+    /** false opens a visible browser window (debugging only). */
+    headless: optionalEnv("WHATSAPP_WEB_HEADLESS", "true") !== "false",
+  },
+
   // Browser origins allowed to call the API: the production site, FRONTEND_URL, local dev, plus any in
   // CORS_ORIGINS (comma-separated). Trailing slashes are dropped - a browser's Origin header never has one.
   corsOrigins: [

@@ -1,5 +1,6 @@
 import { env } from "../config/env.js";
 import { impliedVolatility } from "../utils/blackScholes.js";
+import { modelPricingInputs } from "./pricingInputs.js";
 import { istDateKey } from "../utils/marketHours.js";
 import { getFeatureWeight } from "./featureWeights.service.js";
 import { liveOiStore } from "./oiState.service.js";
@@ -262,13 +263,15 @@ export function analysisExpiry(expiries: readonly string[], now: Date = new Date
 export function reconcileChainIv(chain: OptionChainResponseDto, spot: number, expiry: string, now = Date.now()): number {
   const timeYears = (new Date(`${expiry.slice(0, 10)}T10:00:00.000Z`).getTime() - now) / (365 * 86_400_000);
   if (!(timeYears > 0) || !(spot > 0)) return 0;
+  // Same r and q as the pricing that later uses this IV - an IV backed out with q = 0 and re-priced with q > 0 is biased.
+  const pi = modelPricingInputs(chain.underlyingSymbol, now, timeYears);
   let corrected = 0;
 
   for (const row of chain.rows) {
     for (const [optionType, leg] of [["CE", row.call], ["PE", row.put]] as const) {
       if (!leg) continue;
       const price = leg.bid && leg.ask && leg.ask >= leg.bid ? (leg.bid + leg.ask) / 2 : leg.ltp;
-      const implied = impliedVolatility(price, { optionType, spot, strike: row.strike, timeYears, rate: env.market.riskFreeRate });
+      const implied = impliedVolatility(price, { optionType, spot, strike: row.strike, timeYears, rate: pi.rate, dividendYield: pi.dividendYield });
       const feed = leg.iv;
 
       if (implied === null) {

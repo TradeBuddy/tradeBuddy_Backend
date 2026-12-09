@@ -10,7 +10,7 @@ import * as upstoxClient from "../../../integrations/upstox/upstox.client.js";
 import { isEnabled } from "../../../services/featureFlags.service.js";
 import { getActive } from "../../../services/engineConfig.service.js";
 import * as core from "../calculations/core.js";
-import { classifyOI, readOIBuildup, type OIObservation } from "../calculations/oiBuildup.js";
+import { classifyOI, readOIBuildup, thresholdsForStep, type OIObservation } from "../calculations/oiBuildup.js";
 import { MARKET_DATA_CONFIG_KEY, marketDataConfig, type MarketDataConfig } from "../configurations/marketData.config.js";
 import { expiryInstant, listContracts } from "./futuresContracts.service.js";
 import type { ContractMonth, DepthLevel, FuturesContractDto, FuturesMarketDataDto, FuturesQuoteDto, FuturesSegment, FuturesUnderlyingDto } from "../types/marketData.types.js";
@@ -121,7 +121,7 @@ export function buildQuoteSnapshot(input: {
   const days = core.calendarDaysToExpiry(now, expiryInstant(contract.expiry));
   const fair = core.fairValue(spotPrice, input.riskFreeRate, dividendYieldAssumed, core.yearsToExpiry(now, expiryInstant(contract.expiry)));
 
-  const intraday = readOIBuildup(input.observations);
+  const intraday = readOIBuildup(input.observations, thresholdsForStep(Math.max(0.25, config.pollIntervalSeconds / 60)));
   const ageMs = Math.max(0, now - input.receivedAt);
   return {
     ...contract,
@@ -330,7 +330,9 @@ export async function pollOnce(now = Date.now()): Promise<void> {
       for (const raw of Object.values(response.data ?? {}) as unknown as RawFuturesQuote[]) {
         if (!raw?.instrument_token || positive(raw.last_price) === null) continue;
         const held = state.quotes.get(raw.instrument_token);
-        const observations = [...(held?.observations ?? []), { time: receivedAt, price: raw.last_price, oi: num(raw.oi) }].slice(-cfg.oiObservationWindow);
+        const rawTs = raw.timestamp ? Date.parse(raw.timestamp) : NaN;
+        const oiTimestamp = Number.isFinite(rawTs) ? rawTs : null;
+        const observations = [...(held?.observations ?? []), { time: receivedAt, price: raw.last_price, oi: num(raw.oi), oiTimestamp, instrumentKey: raw.instrument_token }].slice(-cfg.oiObservationWindow);
         state.quotes.set(raw.instrument_token, { raw, receivedAt, observations });
       }
     }

@@ -208,8 +208,20 @@ export async function previewOrder(userId: string, input: PlaceOrderInput, now =
   const e = await evaluateEntry(prisma, userId, input, now);
   return {
     allowed: e.checks.every((c) => c.passed), checks: e.checks, expectedFillPrice: e.expectedPrice, quantity: e.qty,
-    estimatedMargin: e.requiredMargin, estimatedEntryCharges: e.entryCharges, plannedRisk: e.plannedRisk, marginIsEstimate: true,
+    estimatedMargin: e.requiredMargin, estimatedEntryCharges: e.entryCharges, plannedRisk: e.plannedRisk,
+    marginIsEstimate: true, marginSource: "ESTIMATED" as const,
   };
+}
+
+/** Verifies actual Upstox `/charges/margin` for a futures order when live broker verification is requested (V2.2 s9). */
+export async function verifyFuturesLiveMargin(userId: string, input: PlaceOrderInput, now = Date.now()) {
+  const e = await evaluateEntry(prisma, userId, input, now);
+  const { verifyLiveMargin } = await import("../../../services/margin.service.js");
+  return verifyLiveMargin(
+    userId,
+    [{ instrument_key: e.quote.instrumentKey, quantity: e.qty, transaction_type: input.side, product: "D", price: e.expectedPrice ?? undefined }],
+    { plannedStopRisk: e.plannedRisk, historicalEstimate: e.requiredMargin }
+  );
 }
 
 /** Opens a position from a fill (shared by market fills, limit fills and rolls). */

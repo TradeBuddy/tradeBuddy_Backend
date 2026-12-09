@@ -1,5 +1,6 @@
 import { env } from "../config/env.js";
 import { blackScholes } from "../utils/blackScholes.js";
+import { modelPricingInputs } from "./pricingInputs.js";
 import type { MarketSentiment } from "../models/marketRegime.model.js";
 import type { OptionChainRowDto } from "../models/optionChain.model.js";
 import type { StrategyLegDto, StrategyType } from "../models/strategy.model.js";
@@ -126,7 +127,8 @@ export function buildLeg(
     symbol: leg.symbol,
     ltp: leg.ltp,
     entryPrice,
-    quoteTimestamp: leg.timestamp,
+    // The bid/ask's own time (V2.2 s11): leg.timestamp is the last print, and a carried quote must not inherit it.
+    quoteTimestamp: leg.quoteTimestamp ?? leg.timestamp,
     bid: leg.bid,
     ask: leg.ask,
     bidQty: leg.bidQty ?? null,
@@ -328,16 +330,19 @@ export function offsetForDelta(
   optionType: "CE" | "PE",
   targetAbsDelta: number,
   spot: number,
-  timeYears: number
+  timeYears: number,
+  underlying: string | null = null,
+  now = Date.now()
 ): number | null {
   const direction = optionType === "CE" ? 1 : -1;
+  const pi = modelPricingInputs(underlying, now, Math.max(0, timeYears));
   for (let step = 1; step < rows.length; step++) {
     const row = rows[atmIndex + direction * step];
     if (!row) return null;
     const leg = optionType === "CE" ? row.call : row.put;
     if (!leg) continue;
     const delta =
-      finiteOrNull(leg.delta) ?? (finiteOrNull(leg.iv) && timeYears > 0 ? blackScholes({ optionType, spot, strike: row.strike, timeYears, iv: leg.iv as number, rate: env.market.riskFreeRate })?.delta ?? null : null);
+      finiteOrNull(leg.delta) ?? (finiteOrNull(leg.iv) && timeYears > 0 ? blackScholes({ optionType, spot, strike: row.strike, timeYears, iv: leg.iv as number, rate: pi.rate, dividendYield: pi.dividendYield })?.delta ?? null : null);
     if (delta === null) continue;
     if (Math.abs(delta) <= targetAbsDelta) return step;
   }

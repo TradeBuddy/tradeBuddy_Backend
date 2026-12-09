@@ -251,7 +251,12 @@ export function outcomeModelOf(metrics: unknown, excursion: unknown, exits: unkn
 const PASSING = new Set(["VALIDATED", "CONDITIONALLY_VALIDATED"]);
 
 /** Pure: a replay verdict as radar evidence. Only VALIDATED / CONDITIONALLY_VALIDATED may make a setup READY. */
-export function judgeReplayVerdict(record: ReplayVerdictRecord | null, gate: EvidenceGate, now: number): BacktestEvidence {
+/**
+ * `opts.allowSummaryVerdict` (default false): without the strict lifecycle attached, the record's summary status is NOT
+ * trusted - it accepts CONDITIONALLY_VALIDATED and never checks forward paper trades (Rulebook V2 audit, 2026-12-09:
+ * no runtime fallback may let weaker evidence pass). Only the in-sample replay report opts in, and labels the result.
+ */
+export function judgeReplayVerdict(record: ReplayVerdictRecord | null, gate: EvidenceGate, now: number, opts: { allowSummaryVerdict?: boolean } = {}): BacktestEvidence {
   if (!record) return { passed: false, verdict: "NOT_VALIDATED", lifecycle: "BACKTESTING", paperEligible: false, reliabilityScore: null, detail: "No validation yet for this strategy + direction + profile - run the signal replay", trades: 0, totalNet: null, profitFactor: null, winRate: null, runId: null, testedAt: null, period: null, profitablePeriods: null, periods: null };
   const pf = record.profitFactor === null ? "n/a" : record.profitFactor.toFixed(2);
   const summary = `${record.trades} trades, ${rupees(record.netPnl)}, profit factor ${pf}, reliability ${record.reliabilityScore ?? "n/a"}/100`;
@@ -266,7 +271,8 @@ export function judgeReplayVerdict(record: ReplayVerdictRecord | null, gate: Evi
     const verdict = lc.state === "FAILED" || lc.state === "SUSPENDED" ? "FAILED" : lc.recommendable ? "VALIDATED" : lc.state;
     return { ...base, passed: lc.recommendable, verdict, lifecycle: lc.state, paperEligible: lc.paperEligible, validationStatus: record.strictStatus ?? null, detail: `${lc.state.replace(/_/g, " ")}: ${lc.reason} - ${summary}` };
   }
-  if (PASSING.has(record.status)) return { ...base, passed: true, verdict: record.status, detail: `${record.status}: ${summary}` };
+  if (!opts.allowSummaryVerdict && PASSING.has(record.status)) return { ...base, passed: false, verdict: "NOT_VALIDATED", paperEligible: false, detail: `No strict validation lifecycle for this verdict (${record.status}) - a summary verdict alone cannot make a setup READY: ${summary}` };
+  if (PASSING.has(record.status)) return { ...base, passed: true, verdict: record.status, detail: `${record.status} (summary verdict, in-sample - not strict validation): ${summary}` };
   return { ...base, passed: false, verdict: record.status, detail: `${record.status}: ${summary}${record.reasons.length ? ` - ${record.reasons.slice(0, 2).join("; ")}` : ""}` };
 }
 

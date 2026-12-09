@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { registerEngineConfig } from "../../../models/engineConfig.model.js";
 
+/** Intraday square-off (IST): 15 minutes before the 15:30 close, shared by signals, paper positions and the exit advisor. */
+export const INTRADAY_EXIT_IST = "15:15";
+/** A new intraday signal needs at least this long before its own square-off. */
+export const MIN_INTRADAY_HOLD_MINUTES = 15;
+
 /**
  * Versioned Futures signal settings: issuance (sessions, dedupe cooldowns, entry validity), the execution model and
  * exit policy stored with every new signal, and the evaluation job. Charges come from the radar config's versioned
@@ -23,6 +28,11 @@ export const signalsConfigSchema = z.object({
   trackResearch: z.boolean().default(true),
   /** IST "HH:MM": no new INTRADAY entries after this (they'd have no room before the 15:30 close). */
   intradayIssueCutoff: z.string().regex(/^\d{2}:\d{2}$/).default("15:00"),
+  /**
+   * IST "HH:MM": INTRADAY signals are closed (evaluation deadline) at this time, not at the 15:30 close - an exit at the
+   * closing bell cannot be executed reliably (V2.3). Matches the paper square-off and exit advisor (15:15). Rollback: "15:30".
+   */
+  intradayExitIst: z.string().regex(/^\d{2}:\d{2}$/).default(INTRADAY_EXIT_IST),
   /** After a setup closes, the same setup (same levels) isn't re-issued for this long. */
   cooldownMinutes: z.object({ INTRADAY: z.number().min(0), SWING: z.number().min(0), POSITIONAL: z.number().min(0) }).default({ INTRADAY: 60, SWING: 1440, POSITIONAL: 2880 }),
   /** How many entry-timeframe bars the entry zone stays valid after issue. */

@@ -263,3 +263,23 @@ export function sectorBucket(symbol: string): string {
   const upper = symbol.toUpperCase();
   return INDEX_UNDERLYINGS.has(upper) ? "INDEX" : sectorOf(upper) ?? upper;
 }
+
+/** V2.2 s9: live Upstox margin check helper for option / multi-leg entries; marks UNAVAILABLE if broker unverified. */
+export async function verifyOrderMarginWithBroker(
+  userId: string,
+  legs: ReadonlyArray<{ instrumentKey: string; quantity: number; action: "BUY" | "SELL"; price?: number }>,
+  opts: { plannedStopRisk?: number | null; portfolioExposure?: number | null; historicalEstimate?: number | null } = {}
+) {
+  const { verifyLiveMargin } = await import("./margin.service.js");
+  return verifyLiveMargin(
+    userId,
+    legs.map((l) => ({
+      instrument_key: l.instrumentKey,
+      quantity: Math.abs(l.quantity),
+      transaction_type: l.action,
+      product: "D" as const,
+      price: l.price,
+    })),
+    opts
+  );
+}

@@ -55,6 +55,7 @@ export function entryRiskBlock(book: RiskBook, date: string, symbol: string, cfg
   // One position at a time (no averaging); with the one-trade-a-day rule off (research comparisons only) per index, as V1.
   if (book.open.some((o) => cfg.rules.oneTradePerDay || o.symbol === symbol)) hard.push("a momentum trade is still open - no averaging, no second position");
   if (cfg.rules.oneTradePerDay && (book.entriesByDate[date]?.length ?? 0) >= r.maxTradesPerDay) hard.push(`already ${book.entriesByDate[date].length} entry today (max ${r.maxTradesPerDay}) - no re-entry`);
+  if (r.reentryPolicy === "NO_REENTRY_AFTER_LOSS" && book.executed.some((t) => t.date === date && t.net < 0)) hard.push("prior trade today closed at a loss - no re-entry after losing trade");
   if (cfg.rules.lossLimits) {
     const pnl = realized(book, date);
     if (-pnl.day >= r.dailyLossPct * cap) hard.push(`daily loss limit: ${Math.round(-pnl.day)} >= ${Math.round(r.dailyLossPct * cap)}`);

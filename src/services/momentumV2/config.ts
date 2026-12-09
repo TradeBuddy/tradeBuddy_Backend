@@ -46,8 +46,16 @@ export interface MomentumV2Config {
   mtf: { emaFast: number; emaSlow: number; ema15: number; rsiPeriod: number; rsiCallMin: number; rsiCallMax: number; rsiPutMin: number; rsiPutMax: number; dailyEma: number };
   breakout: { recentBars: number; confirmCloses: number; bufferPct: number; maxExtensionPct: number; wickRejectRatio: number };
   contract: { strikesEachSide: number; deltaMin: number; deltaMax: number; maxSpreadPct: number; minOiLots: number; minVolumeLots: number; ivMaxVsAtm: number; premiumMinPctOfSpot: number; premiumMaxPctOfSpot: number; quoteMaxAgeMs: number };
-  exits: { premiumStop: number; trail: Array<{ arm: number; giveback: number }>; breakEvenArm: number; momentumFailureBars: number; staleAfterMin: number; staleMinGain: number };
-  risk: { capital: number; riskPerTradePct: number; capitalRiskStopPct: number; maxLotsPerTrade: number; maxTradesPerDay: number; dailyLossPct: number; weeklyLossPct: number; monthlyLossPct: number };
+  exits: {
+    premiumStop: number; trail: Array<{ arm: number; giveback: number }>; breakEvenArm: number; momentumFailureBars: number; staleAfterMin: number; staleMinGain: number;
+    /**
+     * Trailing formula (Rulebook V2 AP-03). Absent = PREMIUM_GIVEBACK, the pre-registered V2 rule (floor = peak x (1 -
+     * giveback)); left absent in the defaults so the frozen V2 config hash is unchanged. PROFIT_RETENTION = floor =
+     * break-even + (peak - break-even) x retention, armed at `retentionArm` (see services/profitProtection).
+     */
+    trailMode?: "PREMIUM_GIVEBACK" | "PROFIT_RETENTION"; retention?: number; retentionArm?: number;
+  };
+  risk: { capital: number; riskPerTradePct: number; capitalRiskStopPct: number; maxLotsPerTrade: number; maxTradesPerDay: number; dailyLossPct: number; weeklyLossPct: number; monthlyLossPct: number; reentryPolicy?: "NO_REENTRY_AFTER_LOSS" };
   suspension: { consecutiveLosses: number; rollingTrades: number; rollingMinProfitFactor: number; resumeAfterResearchTrades: number; resumeMinResearchNet: number };
   validation: { minOosTrades: number; minOosProfitFactor: number; maxOosDrawdownPct: number; minWalkForwardPositiveShare: number; minForwardPaperSessions: number; minForwardPaperTrades: number; minForwardPaperProfitFactor: number };
   execution: { exitRetryDelaysMs: number[]; reconcileEveryMs: number };

@@ -1,5 +1,5 @@
 import type { StrategyType } from "../models/strategy.model.js";
-import { STRATEGY_CATALOG } from "./strategyCatalog.js";
+import { STRATEGY_CATALOG, poorlyBounded } from "./strategyCatalog.js";
 import type { ReasonCode, RecommendationState } from "./reasonCodes.js";
 
 /**
@@ -26,10 +26,11 @@ const DEFINED_RISK_ALTERNATIVE: Partial<Record<StrategyType, StrategyType>> = {
 /** Why `strategy` may not be auto-recommended, or null when it may. Overlays on held shares are bounded by the holding. */
 export function restrictionFor(strategy: StrategyType): { reason: string; alternative: StrategyType | null } | null {
   const profile = STRATEGY_CATALOG[strategy];
-  if (!profile.unlimitedRisk || profile.requiresHolding) return null;
+  if (!poorlyBounded(profile) || profile.requiresHolding) return null;
   const alternative = DEFINED_RISK_ALTERNATIVE[strategy] ?? null;
   const instead = alternative ? ` - use the defined-risk ${STRATEGY_CATALOG[alternative].label} instead` : "";
-  return { reason: `Unlimited-loss structure, never auto-recommended${instead}`, alternative };
+  const kind = profile.maxLossClass === "LARGE_DEFINED" ? "Large-loss structure (loss bounded only by the underlying reaching zero)" : "Unlimited-loss structure";
+  return { reason: `${kind}, never auto-recommended${instead}`, alternative };
 }
 
 const DATA_CODES: ReadonlySet<ReasonCode> = new Set(["DATA_STALE", "DATA_CONFLICT", "MISSING_DATA"]);
@@ -90,17 +91,44 @@ const usable = (value: number | null | undefined): value is number => value !== 
  * never exceeds that capital. Portfolio, sector and daily budgets are
  * enforced separately (portfolioRisk / riskBudget).
  */
+/**
+ * V2.2 s13 capital-based options risk by risk profile (% of account capital). Initial research settings, not
+ * guaranteed-safe limits. Per-trade and daily are enforced as an extra cap (never a loosening): the effective per-trade
+ * percent is min(the user's own maxRiskPerTradePercent, the profile's), and the result still stays inside the fixed
+ * risk-level rupee limit. Weekly is reported only - the options book has no realised weekly-loss tracker yet.
+ */
+export const OPTIONS_CAPITAL_RISK_PROFILES = {
+  CONSERVATIVE: { perTradePct: 0.25, dailyPct: 0.5, weeklyPct: 1.5 },
+  MODERATE: { perTradePct: 0.5, dailyPct: 1.0, weeklyPct: 2.5 },
+  AGGRESSIVE: { perTradePct: 0.75, dailyPct: 1.5, weeklyPct: 3.0 },
+} as const;
+
+/** The profile row for a risk level (unknown/missing -> MODERATE, as perTradeLossLimit does). */
+export function capitalRiskProfile(riskLevel: string | null | undefined) {
+  return riskLevel === "CONSERVATIVE" || riskLevel === "AGGRESSIVE" ? OPTIONS_CAPITAL_RISK_PROFILES[riskLevel] : OPTIONS_CAPITAL_RISK_PROFILES.MODERATE;
+}
+
+/** Rupee limits for a capital and risk level; null when capital is unknown (the fixed rupee limits then apply alone). */
+export function capitalRiskLimits(riskLevel: string | null | undefined, accountCapital: number | null | undefined): { perTrade: number; daily: number; weekly: number } | null {
+  if (!usable(accountCapital)) return null;
+  const p = capitalRiskProfile(riskLevel);
+  return { perTrade: (accountCapital * p.perTradePct) / 100, daily: (accountCapital * p.dailyPct) / 100, weekly: (accountCapital * p.weeklyPct) / 100 };
+}
+
 export function positionSizingFor(input: {
   riskPerLot: number | null | undefined;
   capitalPerLot: number | null | undefined;
   riskBudget: number;
   accountCapital?: number | null;
   maxRiskPerTradePercent?: number | null;
+  /** V2.2 s13: caps the per-trade percent at the profile's (stricter only). Omitted = no profile cap (legacy callers). */
+  riskLevel?: string | null;
 }): PositionSizingDto {
   const riskPerLot = usable(input.riskPerLot) ? input.riskPerLot : null;
   const capitalPerLot = input.capitalPerLot !== null && input.capitalPerLot !== undefined && Number.isFinite(input.capitalPerLot) ? Math.max(0, input.capitalPerLot) : null;
   const capital = usable(input.accountCapital) ? input.accountCapital : null;
-  const pct = usable(input.maxRiskPerTradePercent) ? input.maxRiskPerTradePercent : 1;
+  const userPct = usable(input.maxRiskPerTradePercent) ? input.maxRiskPerTradePercent : 1;
+  const pct = input.riskLevel !== undefined ? Math.min(userPct, capitalRiskProfile(input.riskLevel).perTradePct) : userPct;
   const levelBudget = usable(input.riskBudget) ? input.riskBudget : 0;
   const riskBudget = capital !== null ? Math.min(levelBudget, (capital * pct) / 100) : levelBudget;
 
@@ -119,7 +147,11 @@ export function positionSizingFor(input: {
     limitedBy,
     basis: !riskPerLot
       ? "Loss is not bounded or unknown - no position size can be established."
-      : `Max loss ₹${Math.round(riskPerLot)} per lot against ${budgetText}${limitedBy === "CAPITAL" ? "; capped by the capital available for margin" : ""}. Portfolio, sector and daily budgets are checked separately.`,
+      : maxLots === 0 && capital !== null
+        ? limitedBy === "CAPITAL"
+          ? `INSUFFICIENT CAPITAL: margin required for one lot exceeds ₹${Math.round(capital)} available capital. The stop is not tightened to fit the account.`
+          : `INSUFFICIENT CAPITAL: one lot risks ₹${Math.round(riskPerLot)}, more than ${budgetText}. The stop is not tightened to fit the account.`
+        : `Max loss ₹${Math.round(riskPerLot)} per lot against ${budgetText}${limitedBy === "CAPITAL" ? "; capped by the capital available for margin" : ""}. Portfolio, sector and daily budgets are checked separately.`,
   };
 }
 

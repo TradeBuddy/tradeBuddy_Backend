@@ -126,6 +126,7 @@ export function scoreDirection(f: Features, side: Side, family: StrategyFamily, 
   add("volume", isNum(e.rvol) ? (e.rvol >= 2 ? 100 : e.rvol >= 1.5 ? 80 : e.rvol >= 1.2 ? 60 : e.rvol >= 1 ? 40 : 20) : null, isNum(e.rvol) ? `RVOL ${e.rvol.toFixed(2)}` : "no volume data (index spot)");
 
   if (!isNum(e.atr) || e.atr <= 0) add("structure", null, "no ATR");
+  else if (f.zones.length === 0 && f.entryBars.length < 60) add("structure", null, "insufficient historical bars for price structure");
   else {
     const z = side === "BUY" ? nearestAbove(f.zones, e.close) : nearestBelow(f.zones, e.close);
     const room = z ? Math.abs(z.price - e.close) / e.atr : null;

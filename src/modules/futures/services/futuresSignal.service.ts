@@ -11,7 +11,7 @@ import { toBars, TIMEFRAME_MS } from "../calculations/candles.js";
 import { roundTripCharges } from "../calculations/charges.js";
 import { evaluateSignal, SIGNAL_ENGINE_VERSION, type Evaluation, type ExitPolicy, type ReasonCode, type SignalParams } from "../calculations/signalEvaluation.js";
 import { RADAR_CONFIG_KEY, type RadarConfig } from "../configurations/radar.config.js";
-import { SIGNALS_CONFIG_KEY, signalsConfig, type SignalsConfig } from "../configurations/signals.config.js";
+import { INTRADAY_EXIT_IST, MIN_INTRADAY_HOLD_MINUTES, SIGNALS_CONFIG_KEY, signalsConfig, type SignalsConfig } from "../configurations/signals.config.js";
 import { PROFILE_TIMEFRAMES, type Profile } from "../strategies/types.js";
 import type { FuturesPrediction } from "../types/radar.types.js";
 import { FuturesSignal } from "../types/futures.types.js";
@@ -43,9 +43,13 @@ export function resetSignalState(): void {
   lastSync.clear();
 }
 
-/** When a signal's evaluation window ends: intraday = that session's 15:30 close; swing 14 days; positional 42 days. */
-export function signalDeadline(profile: Profile, issuedAt: number, expiryAt: number | null): number {
-  const raw = profile === "INTRADAY" ? Math.floor((issuedAt + IST) / 86_400_000) * 86_400_000 - IST + 15.5 * 3_600_000 : issuedAt + (profile === "SWING" ? 14 : 42) * 86_400_000;
+/**
+ * When a signal's evaluation window ends: intraday = that session's square-off time (default 15:15 IST, leaving 15
+ * minutes before the 15:30 close to execute the exit - V2.3); swing 14 days; positional 42 days. Capped at expiry.
+ */
+export function signalDeadline(profile: Profile, issuedAt: number, expiryAt: number | null, intradayExitIst: string = INTRADAY_EXIT_IST): number {
+  const [h, m] = intradayExitIst.split(":").map(Number);
+  const raw = profile === "INTRADAY" ? Math.floor((issuedAt + IST) / 86_400_000) * 86_400_000 - IST + (h * 60 + m) * MINUTE : issuedAt + (profile === "SWING" ? 14 : 42) * 86_400_000;
   return expiryAt !== null ? Math.min(raw, expiryAt) : raw;
 }
 
@@ -57,7 +61,9 @@ export function sessionAllows(profile: Profile, now: number, cfg: SignalsConfig)
   if (profile === "INTRADAY") {
     const [h, m] = cfg.intradayIssueCutoff.split(":").map(Number);
     const minutes = Math.floor(((now + IST) % 86_400_000) / MINUTE);
-    if (minutes >= h * 60 + m) return { ok: false, reason: "INTRADAY_CUTOFF" };
+    const [eh, em] = (cfg.intradayExitIst ?? INTRADAY_EXIT_IST).split(":").map(Number);
+    // Never issue a signal with less than MIN_INTRADAY_HOLD_MINUTES before its own square-off, whatever the cutoff says.
+    if (minutes >= Math.min(h * 60 + m, eh * 60 + em - MIN_INTRADAY_HOLD_MINUTES)) return { ok: false, reason: "INTRADAY_CUTOFF" };
   }
   return { ok: true, reason: null };
 }
@@ -100,7 +106,7 @@ export async function issueSignals(predictions: FuturesPrediction[], now = Date.
       const entryMs = TIMEFRAME_MS[PROFILE_TIMEFRAMES[profile].entry];
       const expiryAt = expiryInstant(p.expiry);
       const validUntil = now + cfg.entryValidityBars[profile] * entryMs;
-      const deadline = signalDeadline(profile, now, expiryAt);
+      const deadline = signalDeadline(profile, now, expiryAt, cfg.intradayExitIst);
       await prisma.$transaction(async (tx) => {
         const row = await tx.futuresPrediction.create({
           data: {
@@ -156,7 +162,8 @@ export function paramsOf(row: PredictionRow, cfg: SignalsConfig): SignalParams {
   return {
     side: row.signal as "BUY" | "SELL", entryMin: Number(row.entryMin), entryMax: Number(row.entryMax), stop: Number(row.stopLoss),
     targets: [Number(row.target1), Number(row.target2), Number(row.target3)], issuedAt, validUntil,
-    deadline: row.validUntil ? row.horizonEndsAt.getTime() : signalDeadline(row.profile as Profile, issuedAt, expiryAt), expiryAt,
+    // Stored deadline wins (history is never rewritten); legacy rows without one keep the 15:30 rule they were issued under.
+    deadline: row.validUntil ? row.horizonEndsAt.getTime() : signalDeadline(row.profile as Profile, issuedAt, expiryAt, "15:30"), expiryAt,
     lotSize: row.lotSize, lots: row.lots ?? cfg.defaultLots,
     exitPolicy: (row.exitPolicy as ExitPolicy | null) ?? { ...cfg.exitPolicy, version: `${cfg.exitPolicy.version}+legacy-default` } as ExitPolicy,
     execution: (row.executionModel as SignalParams["execution"] | null) ?? cfg.execution,

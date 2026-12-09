@@ -12,8 +12,15 @@ export interface StrategyProfile {
   riskTier: RiskLevel;
   /** Net short volatility (short vega): wants premium rich vs realized movement. */
   shortVolatility: boolean;
-  /** Theoretically unlimited loss on at least one side. */
+  /** Theoretically unlimited loss on at least one side (a short call not covered by a long call). */
   unlimitedRisk: boolean;
+  /**
+   * How the maximum loss is bounded (V2.3 OPT-02 classification): DEFINED - small and known at entry; LARGE_DEFINED -
+   * finite but only bounded by the underlying reaching zero (net short puts, e.g. a 1:2 put ratio spread loses most at
+   * S = 0); UNLIMITED - grows without limit as the underlying rises. Gates use `poorlyBounded` so LARGE_DEFINED keeps
+   * the same restrictions as UNLIMITED; only the label changes.
+   */
+  maxLossClass: "DEFINED" | "LARGE_DEFINED" | "UNLIMITED";
   /** Needs a second (later) expiry's chain. */
   needsBackMonth: boolean;
   /** Built on shares the user already holds (covered call, protective put, collar). */
@@ -31,7 +38,18 @@ const profile = (label: string, riskTier: RiskLevel, flags: Partial<Omit<Strateg
   requiresHolding: false,
   requiresRiskApproval: false,
   ...flags,
+  maxLossClass: flags.maxLossClass ?? (flags.unlimitedRisk ? "UNLIMITED" : "DEFINED"),
 });
+
+/** Unlimited or only bounded by the underlying going to zero - never auto-recommended, needs risk approval and an unlimited-risk permission. */
+export function poorlyBounded(p: Pick<StrategyProfile, "maxLossClass">): boolean {
+  return p.maxLossClass !== "DEFINED";
+}
+
+/** Plain words for the loss bound, for reasons and labels. */
+export function maxLossLabel(p: Pick<StrategyProfile, "maxLossClass">): string {
+  return p.maxLossClass === "UNLIMITED" ? "unlimited risk" : p.maxLossClass === "LARGE_DEFINED" ? "a large loss if the underlying collapses" : "defined risk";
+}
 
 export const STRATEGY_CATALOG: Record<StrategyType, StrategyProfile> = {
   LONG_CALL: profile("Long Call", "AGGRESSIVE"),
@@ -51,7 +69,9 @@ export const STRATEGY_CATALOG: Record<StrategyType, StrategyProfile> = {
   CALENDAR_SPREAD: profile("Calendar Spread", "MODERATE", { needsBackMonth: true }),
   DIAGONAL_SPREAD: profile("Diagonal Spread", "MODERATE", { needsBackMonth: true }),
   CALL_RATIO_SPREAD: profile("Call Ratio Spread (1:2)", "AGGRESSIVE", { shortVolatility: true, unlimitedRisk: true, requiresRiskApproval: true }),
-  PUT_RATIO_SPREAD: profile("Put Ratio Spread (1:2)", "AGGRESSIVE", { shortVolatility: true, unlimitedRisk: true, requiresRiskApproval: true }),
+  // 1 long put + 2 short lower puts: the extra short put loses most at S = 0 - finite (2 x lower strike - higher strike +/- premium
+  // per unit), not unlimited. V2.3 corrects the label; the restrictions stay those of an unlimited-risk structure.
+  PUT_RATIO_SPREAD: profile("Put Ratio Spread (1:2)", "AGGRESSIVE", { shortVolatility: true, maxLossClass: "LARGE_DEFINED", requiresRiskApproval: true }),
   CALL_BACKSPREAD: profile("Call Backspread (1:2)", "AGGRESSIVE"),
   PUT_BACKSPREAD: profile("Put Backspread (1:2)", "AGGRESSIVE"),
   COVERED_CALL: profile("Covered Call", "CONSERVATIVE", { shortVolatility: true, requiresHolding: true }),

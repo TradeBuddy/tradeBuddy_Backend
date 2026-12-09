@@ -430,7 +430,7 @@ export function buildTables(runs: ProfileRun[], rules: ValidationRules, audit: T
   for (const run of runs) {
     for (const sc of [...run.latestBySymbol.values()].sort((a, b) => b.confidence - a.confidence)) {
       const sid = sc.strategyId ?? sc.candidateStrategyId;
-      const ev = sc.direction !== "NEUTRAL" && sid ? judgeReplayVerdict(verdictRecord(run.profile, sid, sc.direction), gate, Date.now()) : null;
+      const ev = sc.direction !== "NEUTRAL" && sid ? judgeReplayVerdict(verdictRecord(run.profile, sid, sc.direction), gate, Date.now(), { allowSummaryVerdict: true }) : null;
       const status = sc.classStatus === "READY" && ev ? (ev.passed ? "READY" : ev.verdict === "FAILED" ? "AVOID" : "WATCH") : sc.classStatus;
       const reason = sc.classStatus === "READY" && ev && !ev.passed ? `${ev.verdict === "FAILED" ? "NEGATIVE_HISTORICAL_EXPECTANCY" : "INSUFFICIENT_VALIDATION"}: ${ev.detail}` : sc.reasonCodes.join(", ");
       tA.push([sc.symbol, run.profile, `${istDate(sc.t)} ${istTime(sc.t)}`, sc.direction, status, nameOf(sid), sc.confidence, ev?.reliabilityScore ?? null, sc.entryMin === null ? null : `${sc.entryMin}–${sc.entryMax}`, sc.stop, sc.targets[1] ?? null, reason]);

@@ -8,6 +8,7 @@ import * as instrumentRepository from "../repositories/instrument.repository.js"
 import * as candleRepository from "../repositories/candle.repository.js";
 import { DEFAULT_TIMEFRAME_PROFILES, TIMEFRAME_LOOKBACK_DAYS, type Timeframe } from "./traderProfile.js";
 import { MIN_ANALYSIS_BARS } from "./timeframeAnalysis.js";
+import { checkCandles } from "./dataQuality.js";
 
 export interface CandleSyncResult {
   instrumentKey: string;
@@ -160,7 +161,16 @@ export async function syncHistoricalCandles(
         upstoxClient.getHistoricalCandles(instrument.instrumentKey, config.unit, config.value, chunk.to, chunk.from, accessToken)
       );
 
-      const candles = (response.data?.candles ?? []).map(mapCandleTuple);
+      const rawCandles = (response.data?.candles ?? []).map(mapCandleTuple);
+      const intervalMins = config.unit === "minutes" ? Number(config.value) : config.unit === "hours" ? Number(config.value) * 60 : 375;
+      const dqIssues = rawCandles.length
+        ? checkCandles(rawCandles.map((c) => ({ t: c.timestamp.getTime(), o: c.open, h: c.high, l: c.low, c: c.close, v: c.volume, oi: c.openInterest })), { intervalMinutes: intervalMins })
+        : [];
+      const blockedTimes = new Set(dqIssues.filter((i) => i.code === "NON_POSITIVE_PRICE" || i.code === "INVALID_OHLC" || i.code === "NEGATIVE_VOLUME").map((i) => i.at));
+      if (blockedTimes.size > 0) {
+        logger.warn({ instrumentKey, interval, droppedCount: blockedTimes.size, issues: dqIssues.filter((i) => i.severity === "BLOCK").slice(0, 5) }, "Dropped malformed candles before persistence");
+      }
+      const candles = blockedTimes.size ? rawCandles.filter((c) => !blockedTimes.has(c.timestamp.getTime())) : rawCandles;
 
       if (candles.length > 0) {
         candlesStored += await candleRepository.upsertMany(instrument.id, interval, candles);

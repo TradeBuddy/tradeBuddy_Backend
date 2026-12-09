@@ -1,4 +1,4 @@
-import { classifyOI, readOIBuildup } from "../calculations/oiBuildup.js";
+import { classifyOI, readOIBuildup, thresholdsForStep } from "../calculations/oiBuildup.js";
 import { fairValue, fairValueDeviationPct, oiChangePct, priceChangePct } from "../calculations/core.js";
 import { OIClassification } from "../types/futures.types.js";
 import type { HistoricalFuturesContext } from "../strategies/backtest.js";
@@ -61,7 +61,7 @@ export function futuresContextAt(input: {
   const n = input.observationWindow ?? 15;
   const obs: Array<{ time: number; price: number; oi: number | null }> = [];
   for (let j = k; j >= 0 && obs.length < n && istDay(minutes[j].time) === today; j--) obs.unshift({ time: minutes[j].time, price: minutes[j].close, oi: minutes[j].oi });
-  const intra = readOIBuildup(obs);
+  const intra = readOIBuildup(obs, thresholdsForStep(1));
   const years = (input.expiryAt - t) / (365 * 86_400_000);
   const fair = fairValue(input.spotAt, input.riskFreeRate, input.segment === "STOCK" ? input.dividendYield : 0, years > 0 ? years : null);
   return {

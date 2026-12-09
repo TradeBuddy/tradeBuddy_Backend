@@ -8,6 +8,8 @@ import * as optionChainService from "./optionChain.service.js";
 import { buildLeg, findAtmIndex } from "./strategyLegs.js";
 import { isIndianMarketOpen, istDateKey } from "../utils/marketHours.js";
 import { blackScholes } from "../utils/blackScholes.js";
+import { modelPricingInputs } from "./pricingInputs.js";
+import { sttSellPercent } from "./executionModel.js";
 import {
   GAP_FADE_EXIT_AT, INDICATOR_BOOK_GAIN, INDICATOR_ONE_LOSING_TRY, INDICATOR_STOP_LOSS, MOMENTUM_BOOK_GAIN, MOMENTUM_CHECKPOINTS, MOMENTUM_GUARDS, MOMENTUM_LOCK_ARM, MOMENTUM_LOCK_GIVEBACK,
   MOMENTUM_ENTRY_DELAY, MOMENTUM_ENTRY_WINDOW, MOMENTUM_MIN_MOVE, MOMENTUM_PREDICTION_MAX_AGE_MS, gapFadeSignal, indicatorGuardBlock, indicatorSuggestion, intradayIndicatorRead, istMinutes,
@@ -191,17 +193,19 @@ async function losingSignalsToday(experiment: Experiment, symbol: string, option
   return prisma.optionsRadarSignal.count({ where: { tradeDate: istDateKey(new Date(now)), symbol, experiment, optionType, status: "CLOSED", netPnl: { lt: 0 }, hidden: false } });
 }
 /** Round-trip charges for 1 lot of a bought option (brokerage Rs 20 x 2, STT on the sell, exchange, SEBI, stamp, GST) - as in the research. Pure. */
-export function roundTripCharges(entryPremium: number, exitPremium: number, qty: number): number {
+export function roundTripCharges(entryPremium: number, exitPremium: number, qty: number, tradeDate: string = istDateKey(new Date())): number {
   const buy = entryPremium * qty, sell = exitPremium * qty, brokerage = 40, exchange = (buy + sell) * 0.00035, sebi = (buy + sell) * 0.000001;
-  return brokerage + exchange + sebi + sell * 0.001 + buy * 0.00003 + 0.18 * (brokerage + exchange + sebi);
+  // STT on the sell from the dated schedule (0.1% to 31 Mar 2026, 0.15% from 1 Apr 2026) - was a fixed 0.1% (V2.3 DATA-04).
+  return brokerage + exchange + sebi + sell * (sttSellPercent("OPTION", tradeDate) / 100) + buy * 0.00003 + 0.18 * (brokerage + exchange + sebi);
 }
 
 /** Option price if the index moves to `level` now (Black-Scholes at the contract's IV; delta fallback). Pure. */
-function priceAtIndex(c: Pick<AutoSignalContract, "optionType" | "strike" | "premium" | "iv" | "delta" | "expiry">, spot: number, level: number, now: number): number {
+function priceAtIndex(c: Pick<AutoSignalContract, "optionType" | "strike" | "premium" | "iv" | "delta" | "expiry"> & { label?: string }, spot: number, level: number, now: number): number {
   const years = Math.max((Date.parse(`${c.expiry}T10:00:00Z`) - now) / (365 * 86_400_000), 1 / (365 * 24 * 4)); // expiry 15:30 IST
   if (c.iv && c.iv > 0) {
-    const at = blackScholes({ optionType: c.optionType, spot: level, strike: c.strike, timeYears: years, iv: c.iv, rate: 0.065 })?.price;
-    const here = blackScholes({ optionType: c.optionType, spot, strike: c.strike, timeYears: years, iv: c.iv, rate: 0.065 })?.price;
+    const pi = modelPricingInputs(c.label ? c.label.split(" ")[0] : null, now, years); // label = "NIFTY 24000 CE · ..."
+    const at = blackScholes({ optionType: c.optionType, spot: level, strike: c.strike, timeYears: years, iv: c.iv, rate: pi.rate, dividendYield: pi.dividendYield })?.price;
+    const here = blackScholes({ optionType: c.optionType, spot, strike: c.strike, timeYears: years, iv: c.iv, rate: pi.rate, dividendYield: pi.dividendYield })?.price;
     if (at !== undefined && here !== undefined && here > 0) return Math.max(0, c.premium * (at / here));
   }
   return Math.max(0, c.premium - Math.abs(c.delta ?? 0.5) * Math.abs(spot - level));
@@ -236,7 +240,7 @@ export function rankSignals(signals: AutoSignal[]): AutoSignal[] {
 }
 
 /** The contract the Auto-pilot would buy now: next expiry after today, ATM strike, executable ask. Null when no fresh quote. */
-async function contractFor(symbol: string, experiment: Experiment, optionType: "CE" | "PE", spot: number | null, now: number): Promise<AutoSignalContract | null> {
+export async function contractFor(symbol: string, experiment: Experiment, optionType: "CE" | "PE", spot: number | null, now: number): Promise<AutoSignalContract | null> {
   if (!spot) return null;
   try {
     const today = istDateKey(new Date(now));

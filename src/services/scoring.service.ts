@@ -6,6 +6,20 @@ import type { TechnicalContextDto } from "../models/technicalContext.model.js";
 import type { HistoricalWinRateStats } from "./performanceAnalytics.service.js";
 import { STRATEGY_CATALOG, isShortVolatility, strategyBias } from "./strategyCatalog.js";
 import type { PredictionDto } from "../models/prediction.model.js";
+import { parseExpiryMs } from "./payoff.service.js";
+
+/** V2.2 research baseline component weights (sum strictly = 100 before risk/event penalties). */
+export const OPTIONS_SCORING_WEIGHTS_V22 = Object.freeze({
+  marketDirectionAndRegime: 20,
+  strategySuitability: 10,
+  liquidityAndExecution: 15,
+  volatilitySuitability: 10,
+  momentum: 10,
+  supportAndResistance: 10,
+  optionGreeksAndExpiry: 10,
+  netRewardAndRisk: 10,
+  predictionAgreement: 5,
+} as const);
 
 /**
  * 0-10: a strategy whose lean matches the prediction's direction earns up to
@@ -294,7 +308,7 @@ export function scoreOpportunity(input: {
   gatedWeights?: { oiFlow: number; pcr: number };
   /** The expiry this structure actually uses (defaults to the nearest). */
   expiry?: string | null;
-}): { score: number; scoreBreakdown: ScoreBreakdownDto; confidence: ConfidenceBreakdownDto } {
+}): { score: number; scoreBreakdown: ScoreBreakdownDto; confidence: ConfidenceBreakdownDto; normalizedScore: number; technicalScore: number } {
   const { strategy, legs, payoff, regime, riskLevel, eventRisk, customWeights, technicalContext, historicalPerformance } = input;
   const w = customWeights;
 
@@ -314,8 +328,8 @@ export function scoreOpportunity(input: {
   const vixAdjustment = vix === null || !Number.isFinite(vix) ? 5 : clamp(10 - Math.max(0, vix - vixBase) * vixSlope, 0, 10);
 
   const expiryText = input.expiry ?? regime.indicators.nearestExpiry;
-  const expiry = expiryText ? new Date(expiryText) : null;
-  const days = expiry ? (expiry.getTime() - (input.now ?? new Date()).getTime()) / 86_400_000 : 0;
+  const expiryMs = expiryText ? parseExpiryMs(expiryText) : null;
+  const days = expiryMs !== null && Number.isFinite(expiryMs) ? (expiryMs - (input.now ?? new Date()).getTime()) / 86_400_000 : 0;
   const minDays = input.expiryMinDays ?? 7;
   const maxDays = input.expiryMaxDays ?? 35;
 
@@ -366,7 +380,28 @@ export function scoreOpportunity(input: {
     predictionAlignment,
   };
 
-  const rawScore = clamp(Object.values(scoreBreakdown).reduce((sum, value) => sum + (value ?? 0), 0), 0, 100);
+  // Cap positive technical sum at 100 BEFORE applying penalties, and exclude historical performance from strategy
+  // technical confidence so an -15 event risk penalty or negative history adjustment cannot disappear into >100 excess.
+  const positiveTechnicalSum =
+    regimeClarity +
+    scoreBreakdown.liquidity +
+    scoreBreakdown.ivPositioning +
+    scoreBreakdown.vixAdjustment +
+    expirySweetSpot +
+    scoreBreakdown.riskRewardScore +
+    Math.max(0, riskLevelAdjustment) +
+    oiStructure +
+    trendStrength +
+    supportResistance +
+    multiTimeframeAlignment +
+    greeksAlignment +
+    predictionAlignment;
+
+  const normalizedPositive = clamp(positiveTechnicalSum, 0, 100);
+  // V2.3 OPT-07: historical results can only count AGAINST a setup here - a good track record qualifies a strategy
+  // through the independent evidence gates (EDGE / validation lifecycle), it never inflates today's technical score.
+  const penalties = eventRiskPenalty + Math.min(0, riskLevelAdjustment) + Math.min(0, historicalPerformanceScore);
+  const rawScore = clamp(normalizedPositive + penalties, 0, 100);
   // Data quality can only pull confidence down, never up (Part 5/88): a
   // strong model read on degraded inputs is still a degraded read.
   const dataQuality = clamp(input.dataQualityScore ?? 1, 0, 1);
@@ -376,15 +411,68 @@ export function scoreOpportunity(input: {
   }
 
   const pct = (value: number, max: number) => round(clamp((value / max) * 100, 0, 100));
+  const stratMax = 15 + (w?.expirySweetSpotPoints ?? 10) + 15 + (w?.greeksAlignmentMaxPoints ?? 10);
   const confidence: ConfidenceBreakdownDto = {
     data: round(dataQuality * 100),
     // The prediction engine's own direction confidence when available - it
     // already combines the evidence groups without double counting.
     direction: input.prediction ? input.prediction.directionConfidence : pct(regimeClarity + trendStrength + multiTimeframeAlignment + oiStructure, 20 + 10 + 8 + 10),
-    strategy: pct(ivPositioning + expirySweetSpot + riskRewardScore + greeksAlignment + historicalPerformanceScore + eventRiskPenalty, 15 + 10 + 15 + 10),
+    strategy: pct(ivPositioning + expirySweetSpot + riskRewardScore + greeksAlignment, stratMax),
     execution: pct(liquidity, 20),
   };
 
-  return { score, scoreBreakdown, confidence };
+  // V2.3 OPT-01 authoritative normalized score (fixed denominator) - reported alongside; READY/WATCH still gate on
+  // `score` until thresholds are recalibrated for the new scale (OPTIONS_SCORE_MODE, research pending).
+  const normalized = normalizedOptionsScore(scoreBreakdown, w, dataQuality);
+  return { score, scoreBreakdown, confidence, normalizedScore: normalized.final, technicalScore: normalized.technical };
+}
+
+/**
+ * V2.3 OPT-01: maximum points each POSITIVE component can earn under the given weights (the fixed denominator).
+ * Penalty components (event risk, a risk-profile mismatch, poor history) are not part of it.
+ */
+export function optionsScoreMaxima(w?: ScoringWeightsConfig | null): Record<string, number> {
+  return {
+    regimeClarity: Math.max(w?.regimeClarityTrendingBreakout ?? 20, w?.regimeClarityRangeHighLowVol ?? 14, w?.regimeClarityUncertain ?? 0),
+    liquidity: (w?.liquidityMaxSpreadPoints ?? 10) + 10,
+    ivPositioning: 15,
+    vixAdjustment: 10,
+    expirySweetSpot: Math.max(w?.expirySweetSpotPoints ?? 10, w?.expiryMediumPoints ?? 6, w?.expiryLowPoints ?? 2),
+    riskRewardScore: 15,
+    riskLevelAdjustment: Math.max(0, w?.riskLevelAlignmentMatch ?? 10),
+    oiStructure: w?.oiStructureMaxPoints ?? 10,
+    trendStrength: w?.trendStrengthMaxPoints ?? 10,
+    supportResistance: w?.supportResistanceMaxPoints ?? 10,
+    multiTimeframeAlignment: w?.multiTimeframeAlignmentPoints ?? 8,
+    greeksAlignment: w?.greeksAlignmentMaxPoints ?? 10,
+    predictionAlignment: 10,
+  };
+}
+
+/**
+ * V2.3 OPT-01 - the single authoritative options scoring formula:
+ *   technical = 100 x (earned positive points) / (total defined positive points)       [fixed denominator]
+ *   final     = clamp(technical - penalties, 0, 100) x dataQuality                       [penalties are positive numbers]
+ * A component with no data earns 0 of its maximum when listed in `missing` (no weight redistribution). Mandatory data,
+ * historical evidence, capital and execution eligibility are separate gates and never enter this number.
+ */
+export function normalizedOptionsScore(
+  b: Partial<ScoreBreakdownDto>,
+  w?: ScoringWeightsConfig | null,
+  dataQuality = 1,
+  missing: ReadonlySet<string> = new Set()
+): { technical: number; penalties: number; final: number; earned: number; denominator: number } {
+  const max = optionsScoreMaxima(w);
+  const denominator = Object.values(max).reduce((sum, v) => sum + v, 0);
+  let earned = 0;
+  for (const [key, cap] of Object.entries(max)) {
+    if (missing.has(key)) continue;
+    const v = (b as Record<string, number | undefined>)[key];
+    if (typeof v === "number" && Number.isFinite(v)) earned += clamp(v, 0, cap);
+  }
+  const penalties = -(Math.min(0, b.eventRiskPenalty ?? 0) + Math.min(0, b.riskLevelAdjustment ?? 0) + Math.min(0, b.historicalPerformance ?? 0));
+  const technical = denominator > 0 ? (100 * earned) / denominator : 0;
+  const final = clamp(technical - penalties, 0, 100) * clamp(dataQuality, 0, 1);
+  return { technical: round(technical), penalties: round(penalties), final: round(final), earned: round(earned), denominator };
 }
 

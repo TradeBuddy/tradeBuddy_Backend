@@ -33,6 +33,51 @@ export const DEFAULT_OI_THRESHOLDS: Readonly<OIBuildupThresholds> = Object.freez
   exceptionalRelativeVolume: 2,
 });
 
+/**
+ * INV-01 (Rulebook V2 audit, 2026-12-09): DEFAULT_OI_THRESHOLDS are DAILY-change values (0.15% price, 0.5% OI) but the
+ * live intraday read and the replay apply them to 1-minute steps, where a 0.5% OI change in one minute is rare - the
+ * intraday buildup is then almost always NEUTRAL / UNAVAILABLE. These per-timeframe values are RESEARCH CANDIDATES
+ * from the V2 spec, not validated; they are used only when a caller asks for them (thresholdsForStep), and the live
+ * defaults are unchanged until a comparison on real 1-minute futures OI history supports a switch.
+ */
+export const OI_THRESHOLD_CANDIDATES: Readonly<Record<"1m" | "5m" | "15m" | "1d", { price: number; oi: number }>> = Object.freeze({
+  "1m": { price: 0.03, oi: 0.1 },
+  "5m": { price: 0.05, oi: 0.2 },
+  "15m": { price: 0.1, oi: 0.3 },
+  "1d": { price: 0.15, oi: 0.5 },
+});
+
+/** The candidate thresholds for observations `stepMinutes` apart (nearest timeframe at or above the step). Pure. */
+export function thresholdsForStep(stepMinutes: number, base: OIBuildupThresholds = DEFAULT_OI_THRESHOLDS): OIBuildupThresholds {
+  const tf = stepMinutes <= 1 ? "1m" : stepMinutes <= 5 ? "5m" : stepMinutes <= 15 ? "15m" : "1d";
+  const c = OI_THRESHOLD_CANDIDATES[tf];
+  return { ...base, minimumPriceChangePct: c.price, minimumOIChangePct: c.oi };
+}
+
+/**
+ * Rolling-percentile alternative: the threshold is the `pct` percentile of the instrument's own recent ABSOLUTE step
+ * changes (same timeframe), so it adapts to the instrument and the session. Null with fewer than `minSamples`
+ * observations - never a guessed value. Pure.
+ */
+export function percentileThreshold(absChanges: number[], pct = 0.7, minSamples = 50): number | null {
+  const xs = absChanges.filter((x) => Number.isFinite(x)).map(Math.abs).sort((a, b) => a - b);
+  if (xs.length < minSamples) return null;
+  const pos = (xs.length - 1) * Math.min(1, Math.max(0, pct));
+  const lo = Math.floor(pos), hi = Math.ceil(pos);
+  return xs[lo] + (xs[hi] - xs[lo]) * (pos - lo);
+}
+
+/** Volatility-adjusted price threshold: k x the instrument's ATR% scaled to the step (sqrt-time). Pure. */
+export function volatilityAdjustedPriceThreshold(dailyAtrPct: number, stepMinutes: number, k = 0.25, sessionMinutes = 375): number | null {
+  if (!(dailyAtrPct > 0) || !(stepMinutes > 0)) return null;
+  return k * dailyAtrPct * Math.sqrt(Math.min(1, stepMinutes / sessionMinutes));
+}
+
+/** True when the two observations belong to different contracts (rollover) - their OI must never be compared. Pure. */
+export function crossesContract(a: { instrumentKey?: string | null }, b: { instrumentKey?: string | null }): boolean {
+  return Boolean(a.instrumentKey && b.instrumentKey && a.instrumentKey !== b.instrumentKey);
+}
+
 type Move = "UP" | "DOWN" | "FLAT";
 const moveOf = (changePct: number, minimum: number): Move => (changePct >= minimum ? "UP" : changePct <= -minimum ? "DOWN" : "FLAT");
 
@@ -82,6 +127,8 @@ export interface OIObservation {
   oi: number | null;
   /** Exchange timestamp of the OI value, when the feed provides it. */
   oiTimestamp?: number | null;
+  /** Contract identifier so rollover switches never compare unrelated contracts. */
+  instrumentKey?: string | null;
 }
 
 export interface OIStep {
@@ -124,6 +171,10 @@ export function readOIBuildup(observations: OIObservation[], thresholds: OIBuild
   }
   const steps: OIStep[] = [];
   for (let i = 1; i < kept.length; i++) {
+    if (crossesContract(kept[i - 1], kept[i])) {
+      steps.push({ from: kept[i - 1].time, to: kept[i].time, priceChangePct: null, oiChangePct: null, classification: OIClassification.UNAVAILABLE });
+      continue;
+    }
     const p = priceChangePct(kept[i].price, kept[i - 1].price);
     const o = oiChangePct(kept[i].oi, kept[i - 1].oi);
     steps.push({ from: kept[i - 1].time, to: kept[i].time, priceChangePct: p, oiChangePct: o, classification: classifyOI(p, o, thresholds) });

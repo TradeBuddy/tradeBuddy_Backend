@@ -3,6 +3,7 @@ import { env } from "../config/env.js";
 import type { RankedOpportunityDto } from "../models/radar.model.js";
 import type { ExpectedMoveDto, StrategyLegDto, StrategyType } from "../models/strategy.model.js";
 import { blackScholes, normPdf } from "../utils/blackScholes.js";
+import { legPricingInputs } from "./pricingInputs.js";
 import { istDateKey } from "../utils/marketHours.js";
 import { sessionFor } from "./exchangeCalendar.js";
 import { computeExpectedMove, entryPrice, estimateTransactionCost, expectedValueAtExit } from "./payoff.service.js";
@@ -150,7 +151,6 @@ export function holdingOutlook(traderType: TraderType, input: HoldingOutlookInpu
   const base = { model, label, holdMinutes: Math.round(holdMs / MINUTE), costToExit };
   if (!sigma) return { ...base, expectedMove: null, probabilityOfProfit: null, pnlAtMove: null };
 
-  const rate = env.market.riskFreeRate;
   const pnlAt = (price: number): number | null => {
     let pnl = 0;
     for (const leg of legs) {
@@ -161,7 +161,8 @@ export function holdingOutlook(traderType: TraderType, input: HoldingOutlookInpu
         const remainingYears = (expiryAt(leg) - exitAt) / MS_PER_YEAR;
         if (remainingYears <= 0) value = intrinsic;
         else {
-          const priced = blackScholes({ optionType: leg.optionType, spot: price, strike: leg.strike, timeYears: remainingYears, iv: leg.iv && leg.iv > 0 ? leg.iv : sigma, rate });
+          const pi = legPricingInputs(leg, exitAt, remainingYears);
+          const priced = blackScholes({ optionType: leg.optionType, spot: price, strike: leg.strike, timeYears: remainingYears, iv: leg.iv && leg.iv > 0 ? leg.iv : sigma, rate: pi.rate, dividendYield: pi.dividendYield });
           if (!priced) return null;
           value = priced.price;
         }

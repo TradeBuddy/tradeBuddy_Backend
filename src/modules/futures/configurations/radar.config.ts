@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { registerEngineConfig } from "../../../models/engineConfig.model.js";
+import { VALIDATION_THRESHOLDS } from "../../../services/validationLifecycle.js";
 
 /**
  * Versioned Futures Radar settings. Every number is the spec's INITIAL RESEARCH value (§14, §17, §18, §22-23, §27,
@@ -210,7 +211,8 @@ export const radarConfigSchema = z.object({
     enabled: z.boolean().default(true),
     minimumTrades: z.number().int().min(1).default(20),
     minimumProfitFactor: z.number().min(0).default(1.1),
-    maximumAgeDays: z.number().min(1).max(90).default(7),
+    /** Re-run freshness - the shared V2.3 rule (validationLifecycle VALIDATION_THRESHOLDS.maxRunAgeDays); evidence windows also expire after maxEvidenceAgeDays. */
+    maximumAgeDays: z.number().min(1).max(90).default(VALIDATION_THRESHOLDS.maxRunAgeDays),
     minimumProfitablePeriods: z.number().int().min(0).max(12).default(3),
     /**
      * REPLAY_VALIDATION (default): the verdict of the latest signal replay (same engine as the radar) for this
@@ -235,7 +237,8 @@ export const radarConfigSchema = z.object({
   ranking: z.object({ score: z.number().min(0).default(0.5), rewardRiskT1: z.number().min(0).default(20), stability: z.number().min(0).default(10), liquidity: z.number().min(0).default(5), history: z.number().min(0).default(10), minHistorySample: z.number().int().min(1).default(30) }).default({}),
   charges: z.object({
     brokeragePerOrder: z.number().min(0).default(20),
-    sttSellPercent: z.number().min(0).default(0.02),
+    /** Futures STT on the sell value: 0.05% since 1 Apr 2026 (was 0.02%; V2.3 DATA-04, services/chargeSchedule.ts). */
+    sttSellPercent: z.number().min(0).default(0.05),
     exchangeTxnPercent: z.number().min(0).default(0.00173),
     sebiFeePercent: z.number().min(0).default(0.0001),
     stampDutyBuyPercent: z.number().min(0).default(0.002),

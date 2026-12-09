@@ -1,7 +1,7 @@
 import type { RankedOpportunityDto } from "../models/radar.model.js";
 import type { RiskContext } from "./portfolioRisk.service.js";
 import { evaluateRisk } from "./portfolioRisk.service.js";
-import { positionSizingFor } from "./radarOutput.js";
+import { capitalRiskLimits, positionSizingFor } from "./radarOutput.js";
 import { evaluateRiskBudget, type BudgetTrade } from "./riskBudget.js";
 import { STRATEGY_CATALOG } from "./strategyCatalog.js";
 import { TRADER_RULES, daysToExpiry, traderExpiryBlockReason, traderStrategyBlockReason } from "./traderProfile.js";
@@ -26,6 +26,8 @@ export interface UserRiskInputs {
   openTrades?: BudgetTrade[];
   /** Null = the user's portfolio couldn't be loaded; risk checks are then skipped (the detail page shows UNAVAILABLE, not BLOCKED). */
   risk: RiskContext | null;
+  /** user.riskLevel - V2.2 s13 capital-based caps (per-trade %, daily %). */
+  riskLevel?: string | null;
   /** perTradeLossLimit(user.riskLevel). */
   lossLimit: number;
   accountCapital: number | null;
@@ -67,18 +69,19 @@ export function blockReasonForUser(opp: RankedOpportunityDto, user: UserRiskInpu
     const check = evaluateRisk(user.risk, opp.underlyingSymbol, opp.spotPrice, { marginRequired: opp.marginRequired ?? undefined, maxLoss: opp.maxLoss }, opp.netGreeks ?? undefined);
     if (check.status === "BLOCKED") return `Risk limits: ${check.reasons.join("; ")}`;
   }
-  if (user.openTrades?.length) {
-    const budget = evaluateRiskBudget(user.openTrades, { underlyingSymbol: opp.underlyingSymbol, strategy: opp.strategy, expiry: opp.expiry ?? "", maxLoss: opp.maxLoss });
-    if (budget.length) return `Risk budget: ${budget.join("; ")}`;
-  }
   const sizing = positionSizingFor({
     riskPerLot: opp.maxLoss,
     capitalPerLot: opp.marginRequired ?? (opp.netPremium < 0 ? -opp.netPremium : null),
     riskBudget: user.lossLimit,
     accountCapital: user.accountCapital,
     maxRiskPerTradePercent: user.maxRiskPerTradePercent,
+    riskLevel: user.riskLevel ?? null,
   });
   if (sizing.maxLots === 0) return `No safe position size: ${sizing.basis}`;
+  const budget = evaluateRiskBudget(user.openTrades ?? [], { underlyingSymbol: opp.underlyingSymbol, strategy: opp.strategy, expiry: opp.expiry ?? "", maxLoss: opp.maxLoss }, now, {
+    dailyMaxLoss: capitalRiskLimits(user.riskLevel, user.accountCapital)?.daily ?? null,
+  });
+  if (budget.length) return `Risk budget: ${budget.join("; ")}`;
   return null;
 }
 

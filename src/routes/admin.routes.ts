@@ -1,6 +1,7 @@
 import { Router } from "express";
 import * as adminController from "../controllers/admin.controller.js";
 import * as whatsappAdmin from "../controllers/whatsappAdmin.controller.js";
+import * as autoPilotLifecycle from "../controllers/autoPilotLifecycle.controller.js";
 import { authMiddleware } from "../middleware/auth.middleware.js";
 import { adminMiddleware } from "../middleware/admin.middleware.js";
 import { validate } from "../middleware/validation.middleware.js";
@@ -35,6 +36,10 @@ router.post("/whatsapp/relink", whatsappAdmin.relinkWhatsApp);
 
 // Live user-management panel (admin CCTV).
 router.get("/users/live", adminController.getLiveUsers);
+
+// V2.3 AP-08: auto-pilot strategy lifecycle - suspension, shadow testing, recovery review, approval, reactivation.
+router.get("/autopilot/strategies", autoPilotLifecycle.listStrategyLifecycles);
+router.post("/autopilot/strategies/:strategyId/lifecycle", validate(autoPilotLifecycle.lifecycleActionSchema), autoPilotLifecycle.applyStrategyLifecycleAction);
 
 // Signal board: radar + TradingView indicators + auto-pilot buy checks per symbol.
 router.get("/signals", adminController.getSignalBoard);

@@ -55,7 +55,28 @@ let loading: Promise<void> | null = null;
 
 const empty = (): ProvenStrategies => ({ INDEX: new Set(), STOCK: new Set() });
 
+/** scope|horizon|strategy -> latest verdict (any verdict) - for the central validation label (validationGate.ts). */
+let verdicts = new Map<string, { verdict: string; trades: number; testedAt: Date }>();
+const verdictKey = (scope: string, horizonDays: number, strategy: string) => `${scope}|${horizonDays}|${strategy}`;
+
+async function loadVerdicts(): Promise<void> {
+  const rows = await prisma.strategyVerdict.findMany({ select: { scope: true, horizonDays: true, strategy: true, verdict: true, trades: true, testedAt: true } });
+  const next = new Map<string, { verdict: string; trades: number; testedAt: Date }>();
+  for (const row of rows ?? []) {
+    if (!row || typeof row.verdict !== "string" || !(row.testedAt instanceof Date)) continue;
+    next.set(verdictKey(row.scope, row.horizonDays, row.strategy), { verdict: row.verdict, trades: row.trades ?? 0, testedAt: row.testedAt });
+  }
+  verdicts = next;
+}
+
+/** The stored verdict for a strategy at a scope and horizon (refreshed with the EDGE set), or null. */
+export async function getVerdictFor(strategy: string, scope: StrategyScope, horizonDays: number): Promise<{ verdict: string; trades: number; testedAt: Date } | null> {
+  await refresh();
+  return verdicts.get(verdictKey(scope, horizonDays, strategy)) ?? null;
+}
+
 async function load(): Promise<void> {
+  await loadVerdicts().catch((error) => logger.warn({ error }, "Strategy verdict labels unavailable"));
   const rows = await prisma.strategyVerdict.findMany({ where: { verdict: "EDGE" }, select: { scope: true, horizonDays: true, strategy: true } });
   const next = new Map<number, ProvenStrategies>();
   for (const row of rows) {

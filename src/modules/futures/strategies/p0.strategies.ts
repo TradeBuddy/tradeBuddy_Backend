@@ -13,7 +13,7 @@ const sign = (side: Side) => (side === "BUY" ? 1 : -1);
 const cond = (name: string, passed: boolean | null, detail: string, required = true, allowedWhenUnavailable = false): Condition => ({ name, passed, detail, required, allowedWhenUnavailable });
 const bool = (value: boolean | null | undefined): boolean | null => (value === null || value === undefined ? null : value);
 
-const HOLD = { INTRADAY: "Same session", SWING: "2-10 sessions", POSITIONAL: "2-6 weeks" };
+const HOLD = { INTRADAY: "Same session", SWING: "Short swing (~7 market hrs EXIT-06; max 2-10 sessions)", POSITIONAL: "2-6 weeks (T1 exit EXIT-02)" };
 
 function rvolCondition(f: Features, minimum: number, required = true): Condition {
   const r = f.entry.rvol;

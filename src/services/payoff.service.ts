@@ -1,5 +1,8 @@
+import { exactExpiryPayoff } from "./exactPayoff.js";
 import { env } from "../config/env.js";
 import { blackScholes, normPdf } from "../utils/blackScholes.js";
+import { legPricingInputs } from "./pricingInputs.js";
+import { derivativeChargeRates } from "./executionModel.js";
 import type {
   ExpectedMoveDto,
   NetGreeksDto,
@@ -11,6 +14,11 @@ import type {
 } from "../models/strategy.model.js";
 
 const MS_PER_YEAR = 365 * 86_400_000;
+
+/** Parses date-only "YYYY-MM-DD" expiries as 15:30 IST (10:00:00Z), matching NSE/BSE F&O expiry close. */
+export function parseExpiryMs(expiry: string): number {
+  return /^\d{4}-\d{2}-\d{2}$/.test(expiry) ? Date.parse(`${expiry}T10:00:00.000Z`) : Date.parse(expiry);
+}
 
 /**
  * The price this leg would actually trade at - the ask for a buy, the bid
@@ -43,18 +51,34 @@ export interface ChargesBreakdown {
  * stamp duty, and DP for delivery stock). Option legs use the F&O rates; a stock (EQ) leg uses cash-equity rates - a
  * BUY is held as delivery (STT both sides + DP on the sell), a SELL-first leg is an intraday short.
  */
-export function transactionCostBreakdown(legs: StrategyLegDto[], lotSize: number): ChargesBreakdown {
+export function transactionCostBreakdown(
+  legs: StrategyLegDto[],
+  lotSize: number,
+  options?: { tradeDate?: string; exchange?: string | null; bseExchangeTxnPercent?: number }
+): ChargesBreakdown {
   const c = env.charges;
   const out = { brokerage: 0, stt: 0, exchange: 0, sebi: 0, gst: 0, stampDuty: 0, dp: 0 };
-  const fnoSide = (action: "BUY" | "SELL", turnover: number) => {
-    const exchangeTxn = (turnover * c.exchangeTxnPercent) / 100;
-    const sebi = (turnover * c.sebiFeePercent) / 100;
-    out.brokerage += c.brokeragePerOrder;
+  const fnoTickets = new Map<string, { action: "BUY" | "SELL"; turnover: number; exchange: string | null }>();
+  const eqTickets = new Map<string, { action: "BUY" | "SELL"; turnover: number; delivery: boolean }>();
+
+  const fnoSide = (action: "BUY" | "SELL", turnover: number, exchange: string | null) => {
+    const rates = options?.tradeDate
+      ? derivativeChargeRates({
+          kind: "OPTION",
+          tradeDate: options.tradeDate,
+          exchange: exchange ?? options.exchange,
+          base: c,
+          bseExchangeTxnPercent: options.bseExchangeTxnPercent,
+        })
+      : { ...c, exchangeTxnPercent: c.exchangeTxnPercent, sttSellPercent: c.sttSellPercent };
+    const exchangeTxn = (turnover * rates.exchangeTxnPercent) / 100;
+    const sebi = (turnover * rates.sebiFeePercent) / 100;
+    out.brokerage += rates.brokeragePerOrder;
     out.exchange += exchangeTxn;
     out.sebi += sebi;
-    out.gst += ((c.brokeragePerOrder + exchangeTxn + sebi) * c.gstPercent) / 100;
-    if (action === "SELL") out.stt += (turnover * c.sttSellPercent) / 100;
-    else out.stampDuty += (turnover * c.stampDutyBuyPercent) / 100;
+    out.gst += ((rates.brokeragePerOrder + exchangeTxn + sebi) * rates.gstPercent) / 100;
+    if (action === "SELL") out.stt += (turnover * rates.sttSellPercent) / 100;
+    else out.stampDuty += (turnover * rates.stampDutyBuyPercent) / 100;
   };
   const equitySide = (action: "BUY" | "SELL", turnover: number, delivery: boolean) => {
     const rates = delivery ? c.equityDelivery : c.equityIntraday;
@@ -71,19 +95,30 @@ export function transactionCostBreakdown(legs: StrategyLegDto[], lotSize: number
     else if (action === "SELL") out.stt += (turnover * c.equityIntraday.sttSellPercent) / 100;
     if (action === "BUY") out.stampDuty += (turnover * rates.stampDutyBuyPercent) / 100;
   };
+
+  // Group identical (instrumentKey, action) legs into one order ticket so 2-lot ratio/butterfly strikes pay 1 brokerage ticket.
   for (const leg of legs) {
-    // Shares already held aren't a new order - no charges to open them.
     if (leg.existingPosition) continue;
     const turnover = entryPrice(leg) * lotSize;
-    const closing = leg.action === "BUY" ? "SELL" : "BUY";
+    const ticketKey = `${leg.instrumentKey}|${leg.action}`;
     if (leg.optionType === "EQ") {
-      const delivery = leg.action === "BUY";
-      equitySide(leg.action, turnover, delivery);
-      equitySide(closing, turnover, delivery);
+      const prev = eqTickets.get(ticketKey);
+      eqTickets.set(ticketKey, { action: leg.action, turnover: (prev?.turnover ?? 0) + turnover, delivery: leg.action === "BUY" });
     } else {
-      fnoSide(leg.action, turnover);
-      fnoSide(closing, turnover);
+      const exch = options?.exchange ?? (leg.instrumentKey.includes("|") ? leg.instrumentKey.split("|")[0] : null);
+      const prev = fnoTickets.get(ticketKey);
+      fnoTickets.set(ticketKey, { action: leg.action, turnover: (prev?.turnover ?? 0) + turnover, exchange: exch });
     }
+  }
+  for (const ticket of eqTickets.values()) {
+    const closing = ticket.action === "BUY" ? "SELL" : "BUY";
+    equitySide(ticket.action, ticket.turnover, ticket.delivery);
+    equitySide(closing, ticket.turnover, ticket.delivery);
+  }
+  for (const ticket of fnoTickets.values()) {
+    const closing = ticket.action === "BUY" ? "SELL" : "BUY";
+    fnoSide(ticket.action, ticket.turnover, ticket.exchange);
+    fnoSide(closing, ticket.turnover, ticket.exchange);
   }
   const r = (x: number) => Math.round(x * 100) / 100;
   const parts = { brokerage: r(out.brokerage), stt: r(out.stt), exchange: r(out.exchange), sebi: r(out.sebi), gst: r(out.gst), stampDuty: r(out.stampDuty) };
@@ -165,14 +200,17 @@ export function computeNetGreeks(legs: StrategyLegDto[], lotSize: number, contex
       feedLegs++;
     } else if (context) {
       const iv = leg.iv ?? context.fallbackIv ?? null;
+      const legYears = yearsToExpiry(leg.expiry, context.now ?? Date.now());
+      const pi = legPricingInputs(leg, context.now ?? Date.now(), legYears);
       const model = iv
         ? blackScholes({
             optionType: leg.optionType as "CE" | "PE",
             spot: context.spot,
             strike: leg.strike,
-            timeYears: yearsToExpiry(leg.expiry, context.now ?? Date.now()),
+            timeYears: legYears,
             iv,
-            rate: context.rate ?? env.market.riskFreeRate,
+            rate: context.rate ?? pi.rate,
+            dividendYield: pi.dividendYield,
           })
         : null;
       if (model) {
@@ -219,7 +257,7 @@ export function evaluatePnLAtPrice(
   legs: StrategyLegDto[],
   spotPrice: number,
   lotSize: number,
-  rate = env.market.riskFreeRate
+  rate?: number
 ): number {
   const evalAt = legs.length > 0 ? evaluationTime(legs) : Date.now();
   let totalPnL = 0;
@@ -232,9 +270,10 @@ export function evaluatePnLAtPrice(
     } else {
       const remainingYears = Math.max(0, (new Date(leg.expiry).getTime() - evalAt) / MS_PER_YEAR);
       const intrinsic = optionType === "CE" ? Math.max(0, spotPrice - leg.strike) : Math.max(0, leg.strike - spotPrice);
+      const pi = remainingYears > 0 && leg.iv ? legPricingInputs(leg, evalAt, remainingYears) : null;
       value =
-        remainingYears > 0 && leg.iv
-          ? blackScholes({ optionType, spot: spotPrice, strike: leg.strike, timeYears: remainingYears, iv: leg.iv, rate })?.price ?? intrinsic
+        pi && leg.iv
+          ? blackScholes({ optionType, spot: spotPrice, strike: leg.strike, timeYears: remainingYears, iv: leg.iv, rate: rate ?? pi.rate, dividendYield: pi.dividendYield })?.price ?? intrinsic
           : intrinsic;
     }
 
@@ -376,8 +415,28 @@ function numericPayoff(strategy: StrategyType, legs: StrategyLegDto[], lotSize: 
  * i.e. uncovered short calls (unlimited loss) or net long calls (unlimited
  * profit). A put-side tail is bounded by zero, so it's always measured.
  */
+/** True when every option leg settles at the same expiry (the exact piecewise-linear analysis applies). */
+export function isSameExpiry(legs: StrategyLegDto[]): boolean {
+  const expiries = new Set(legs.filter((leg) => leg.optionType !== "EQ").map((leg) => parseExpiryMs(leg.expiry)));
+  return expiries.size <= 1;
+}
+
+/** V2.3 OPT-02: exact payoff of a same-expiry structure (one lot per leg row, as the builders emit). */
+export function exactPayoffFor(legs: StrategyLegDto[], lotSize: number) {
+  return exactExpiryPayoff(legs.map((leg) => ({ action: leg.action, optionType: leg.optionType, strike: leg.strike, price: entryPrice(leg), units: lotSize })));
+}
+
 function genericPayoff(strategy: StrategyType, legs: StrategyLegDto[], lotSize: number, spot: number): CoreStrategyPayoff {
-  const scan = numericPayoff(strategy, legs, lotSize, spot, spot * 0.001, spot * 3);
+  // V2.3 OPT-02: a same-expiry structure is piecewise-linear at expiry - solve it exactly (strike breakpoints + the
+  // slope above the top strike) instead of scanning a finite grid. Only a multi-expiry structure falls through to the
+  // model scan below, whose result is a scenario estimate, not a proven bound.
+  if (legs.length > 0 && isSameExpiry(legs)) {
+    const exact = exactPayoffFor(legs, lotSize);
+    return { maxLoss: exact.maxLoss, maxProfit: exact.maxProfit, breakevens: exact.breakevens };
+  }
+  // Low end is exactly 0: a put-side tail (e.g. a put ratio spread's extra short put) is worst when the underlying
+  // goes to zero, and stopping at 0.1% of spot understated that loss (Rulebook V2 audit, 2026-12-09).
+  const scan = numericPayoff(strategy, legs, lotSize, spot, 0, spot * 3);
   const top = spot * 3;
   const slopePerShare =
     (evaluatePnLAtPrice(strategy, legs, top * 1.01, lotSize) - evaluatePnLAtPrice(strategy, legs, top, lotSize)) / (top * 0.01) / Math.max(1, lotSize);
@@ -513,7 +572,13 @@ function computeCorePayoff(strategy: StrategyType, legs: StrategyLegDto[], lotSi
       const buyPut = findLeg(legs, "BUY", "PE");
 
       const netCredit = px(sellCall) - px(buyCall) + (px(sellPut) - px(buyPut));
-      const wingWidth = Math.max(buyCall.strike - sellCall.strike, sellPut.strike - buyPut.strike);
+      const callWing = buyCall.strike - sellCall.strike;
+      const putWing = sellPut.strike - buyPut.strike;
+      const minWing = Math.min(callWing, putWing);
+      if (netCredit >= minWing || minWing <= 0) {
+        return genericPayoff(strategy, legs, lotSize, spot);
+      }
+      const wingWidth = Math.max(callWing, putWing);
       return {
         maxProfit: Math.max(0, netCredit) * lotSize,
         maxLoss: Math.max(0, wingWidth - netCredit) * lotSize,
@@ -525,8 +590,13 @@ function computeCorePayoff(strategy: StrategyType, legs: StrategyLegDto[], lotSi
     case "BUTTERFLY":
     case "PUT_BUTTERFLY": {
       const { lower, atm, upper } = butterflyStrikes(legs);
+      const lowerWing = atm.strike - lower.strike;
+      const upperWing = upper.strike - atm.strike;
+      if (Math.abs(lowerWing - upperWing) > 0.01 || lowerWing <= 0) {
+        return genericPayoff(strategy, legs, lotSize, spot);
+      }
       const netCost = px(lower) + px(upper) - 2 * px(atm);
-      const wingWidth = atm.strike - lower.strike;
+      const wingWidth = lowerWing;
       return {
         maxLoss: Math.max(0, netCost) * lotSize,
         maxProfit: Math.max(0, wingWidth - netCost) * lotSize,
@@ -537,9 +607,8 @@ function computeCorePayoff(strategy: StrategyType, legs: StrategyLegDto[], lotSi
     case "CALENDAR_SPREAD": {
       // legs[0] = back-month BUY, legs[1] = front-month SELL. At the front
       // expiry the back leg is still alive, so there's no closed form -
-      // scan the Black-Scholes-repriced payoff instead. Max loss is at least
-      // the net debit (the far-from-strike limit).
-      const numeric = numericPayoff(strategy, legs, lotSize, spot);
+      // scan across [0, 3x spot] instead of clipping at +-40%.
+      const numeric = numericPayoff(strategy, legs, lotSize, spot, 0, spot * 3);
       const netDebit = Math.max(0, px(legs[0]) - px(legs[1] ?? legs[0])) * lotSize;
       return { ...numeric, maxLoss: Math.max(numeric.maxLoss ?? 0, netDebit) };
     }
@@ -645,6 +714,9 @@ export function computePayoff(
     stressScenarios,
     riskWarning,
     expectedMove,
+    // V2.3 OPT-03: a multi-expiry structure (calendar / diagonal) has no exact expiry payoff - its numbers are a
+    // model scenario estimate (back leg valued by Black-Scholes at the front expiry), not proven bounds.
+    payoffBasis: legs.length > 0 && !isSameExpiry(legs) ? "SCENARIO_ESTIMATE" : "EXACT_EXPIRY",
   };
 }
 
@@ -678,11 +750,14 @@ export function expectedValueAtExpiry(
   spot: number,
   sigma: number | null,
   now = Date.now(),
-  rate = env.market.riskFreeRate
+  rate?: number
 ): number | null {
   if (!sigma || sigma <= 0 || !(spot > 0) || legs.length === 0) return null;
   const timeYears = (evaluationTime(legs) - now) / MS_PER_YEAR;
   if (timeYears <= 0) return null;
+  const pi = legPricingInputs(legs.find((leg) => leg.optionType !== "EQ") ?? legs[0], now, timeYears);
+  // Risk-neutral forward carries the dividend yield: F = S e^((r - q) T).
+  const carry = (rate ?? pi.rate) - pi.dividendYield;
   const calm = sigma / Math.sqrt(1 - TAIL_WEIGHT + TAIL_WEIGHT * TAIL_MULTIPLE ** 2);
   const regimes: Array<[number, number]> = [
     [1 - TAIL_WEIGHT, calm],
@@ -694,7 +769,7 @@ export function expectedValueAtExpiry(
   let mass = 0;
   for (const [share, vol] of regimes) {
     const sigmaT = vol * Math.sqrt(timeYears);
-    const forward = spot * Math.exp(rate * timeYears);
+    const forward = spot * Math.exp(carry * timeYears);
     for (let z = -6; z <= 6; z += dz) {
       const weight = share * normPdf(z) * dz;
       ev += evaluatePnLAtPrice(strategy, legs, forward * Math.exp(-0.5 * sigmaT * sigmaT + sigmaT * z), lotSize) * weight;
@@ -719,7 +794,7 @@ export function expectedValueAtExit(
   sigma: number | null,
   exitAt: number,
   varianceYears: number,
-  rate = env.market.riskFreeRate
+  rate?: number
 ): number | null {
   if (!sigma || sigma <= 0 || !(spot > 0) || legs.length === 0 || !(varianceYears > 0)) return null;
   // An expiry's 15:30 IST close - the hold's own convention (holdingOutlook), so the exit and the expiry line up.
@@ -739,7 +814,8 @@ export function expectedValueAtExit(
       else {
         const intrinsic = leg.optionType === "CE" ? Math.max(0, price - leg.strike) : Math.max(0, leg.strike - price);
         const years = (expiryOf(leg) - exitAt) / MS_PER_YEAR;
-        value = years > 0 ? blackScholes({ optionType: leg.optionType, spot: price, strike: leg.strike, timeYears: years, iv: leg.iv && leg.iv > 0 ? leg.iv : (fallbackIv as number), rate })?.price ?? intrinsic : intrinsic;
+        const pi = legPricingInputs(leg, exitAt, Math.max(0, years));
+        value = years > 0 ? blackScholes({ optionType: leg.optionType, spot: price, strike: leg.strike, timeYears: years, iv: leg.iv && leg.iv > 0 ? leg.iv : (fallbackIv as number), rate: rate ?? pi.rate, dividendYield: pi.dividendYield })?.price ?? intrinsic : intrinsic;
       }
       return sum + (leg.action === "BUY" ? value - entryPrice(leg) : entryPrice(leg) - value) * lotSize;
     }, 0);
@@ -752,7 +828,8 @@ export function expectedValueAtExit(
   let mass = 0;
   for (const [share, vol] of [[1 - TAIL_WEIGHT, calm], [TAIL_WEIGHT, calm * TAIL_MULTIPLE]] as Array<[number, number]>) {
     const sigmaT = vol * Math.sqrt(varianceYears);
-    const forward = spot * Math.exp(rate * varianceYears);
+    const exitPi = legPricingInputs(legs.find((leg) => leg.optionType !== "EQ") ?? legs[0], exitAt, varianceYears);
+    const forward = spot * Math.exp(((rate ?? exitPi.rate) - exitPi.dividendYield) * varianceYears);
     for (let z = -limit; z <= limit; z += dz) {
       const weight = share * normPdf(z) * dz;
       ev += pnlAt(forward * Math.exp(-0.5 * sigmaT * sigmaT + sigmaT * z)) * weight;
@@ -790,7 +867,7 @@ export function computeStressTest(
   spot: number,
   fallbackIv: number | null,
   now = Date.now(),
-  rate = env.market.riskFreeRate
+  rate?: number
 ): StressTestDto {
   const optionLegs = legs.filter((leg) => leg.optionType !== "EQ");
   const spreadOf = (leg: StrategyLegDto) => (leg.bid !== null && leg.ask !== null && leg.ask >= leg.bid ? leg.ask - leg.bid : entryPrice(leg) * 0.02);
@@ -800,7 +877,8 @@ export function computeStressTest(
     const intrinsic = leg.optionType === "CE" ? Math.max(0, s - leg.strike) : Math.max(0, leg.strike - s);
     const iv = leg.iv ?? fallbackIv;
     if (!iv || years <= 0) return intrinsic;
-    return blackScholes({ optionType: leg.optionType, spot: s, strike: leg.strike, timeYears: years, iv: Math.max(0.01, iv * (1 + ivShift / 100)), rate })?.price ?? intrinsic;
+    const pi = legPricingInputs(leg, now, years);
+    return blackScholes({ optionType: leg.optionType, spot: s, strike: leg.strike, timeYears: years, iv: Math.max(0.01, iv * (1 + ivShift / 100)), rate: rate ?? pi.rate, dividendYield: pi.dividendYield })?.price ?? intrinsic;
   };
   /** Close everything now; `exitCost` = extra paid per leg to get out (spread crossing, slippage). */
   const pnlNow = (spotMove: number, ivShift: number, exitCost: (leg: StrategyLegDto) => number = (leg) => spreadOf(leg) / 2) =>

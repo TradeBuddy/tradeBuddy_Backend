@@ -1,10 +1,12 @@
+import { futuresValidation, validationHold, validationLabel } from "../../../services/validationGate.js";
 import { FuturesSignal } from "../types/futures.types.js";
 import { permissionFor, type RadarConfig } from "../configurations/radar.config.js";
 import type { BacktestEvidence, ClassificationStatus, Direction, FuturesPrediction, OpportunityStatus, Profitability, Readiness, ReadinessItem, ReasonCode, ReferenceLevels, RiskCheck, RiskLevel, StrategyResult } from "../types/radar.types.js";
 import { nearestAbove, nearestBelow } from "../calculations/structure.js";
 import { TIMEFRAME_MS } from "../calculations/candles.js";
 import { scoreDirection, timeframeTrendScore } from "./scoring.js";
-import { buildTradePlan, type TradePlan } from "./trade.js";
+import { buildTradePlan, rewardRiskAtExitPolicy, type TradePlan } from "./trade.js";
+import { maxStatusForCoverage } from "../../../services/readinessPolicy.js";
 import { isEligible, PROFILE_TIMEFRAMES, type Features, type Side, type StrategyPlugin } from "./types.js";
 import { ALL_STRATEGIES } from "./catalog.js";
 import type { MarketTrend } from "../calculations/regime.js";
@@ -93,6 +95,8 @@ export function referenceLevelsOf(f: Features, cfg: RadarConfig, leanSide: Side 
 }
 
 export const MARKET_TREND_CHECK = "Not against the market trend";
+/** V2.3 FUT-01/02: the analysed contract must outlive the intended holding period (+ buffer) and be tradable. */
+export const CONTRACT_HORIZON_CHECK = "Contract suits the holding period";
 export const EVENT_AHEAD_CHECK = "No major event in the holding window";
 export const VIX_CHECK = "India VIX not spiking";
 
@@ -121,6 +125,10 @@ export interface EngineContext {
   regime?: import("../calculations/regime.js").MarketRegimeRead | null;
   /** Adverse opening-gap profile of this contract (for the expected-return view); undefined = not computed. */
   gap?: GapProfile | null;
+  /** V2.3 FUT-01/02: does the analysed contract outlive the intended holding period (null = not checked, e.g. replays). */
+  contractSuitability?: { ok: boolean; detail: string } | null;
+  /** Live or estimated broker margin check (Upstox /charges/margin when wired). */
+  brokerMargin?: { ok: boolean; verified: boolean; source: "UPSTOX_API" | "ESTIMATED" | "UNAVAILABLE"; detail: string } | null;
 }
 
 /**
@@ -180,7 +188,8 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
   const tdte = ctx.tradingDaysToExpiry;
   const expiryOk = tdte === null ? null : tdte === 0 ? cfg.risk.allowExpiryDayEntry : f.profile === "INTRADAY" || tdte > 2;
   check("Expiry rules", expiryOk, tdte === null ? "trading days to expiry unknown" : tdte === 0 ? "expiry day: no new entries" : tdte <= 2 && f.profile !== "INTRADAY" ? `${tdte} trading days left: no new overnight positions` : `${tdte} trading days to expiry`);
-  check("Broker margin", null, "margin API not integrated yet - not checked");
+  check("Broker margin", ctx.brokerMargin ? (ctx.brokerMargin.verified ? ctx.brokerMargin.ok : null) : null, ctx.brokerMargin ? ctx.brokerMargin.detail : "margin API not verified - live estimate only");
+  if (ctx.contractSuitability) check(CONTRACT_HORIZON_CHECK, ctx.contractSuitability.ok, ctx.contractSuitability.detail);
   const contractOk = Number.isInteger(f.quote.lotSize) && f.quote.lotSize > 0 && f.quote.tickSize > 0;
   check("Valid contract (lot size, tick size)", contractOk, contractOk ? `lot ${f.quote.lotSize}, tick ${f.quote.tickSize}` : `invalid contract metadata: lot ${f.quote.lotSize}, tick ${f.quote.tickSize}`);
   check("Risk kill switch off", !cfg.risk.killSwitch, cfg.risk.killSwitch ? "the risk kill switch is ON - no new READY setups" : "off");
@@ -195,8 +204,13 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
   // Mandatory data - any failure means DATA_UNAVAILABLE, never a recommendation built on bad inputs.
   const dataChecks: Array<[string, ReasonCode]> = [["Fresh futures quote", "STALE_QUOTE"], ["Enough closed-bar history", "INSUFFICIENT_HISTORY"], ["ATR available", "NO_ATR"], ["Spot/futures basis available", "NO_BASIS"], ["Valid contract (lot size, tick size)", "INVALID_CONTRACT"]];
   for (const [n, code] of dataChecks) { const c = byName(n); if (c?.passed === false) why(code, `${n}: ${c.detail}`); }
-  const coverage = Math.max(buy.maxAchievable, sell.maxAchievable);
-  if (coverage < policy.minimumCoverage) why("LOW_DATA_COVERAGE", `Only ${coverage} of 100 score points are measurable with the data available (needs ${policy.minimumCoverage})`);
+  const preliminaryCandidateSide = !buyStrategy && !sellStrategy ? null : !sellStrategy || (buyStrategy && buy.score >= sell.score) ? "BUY" : "SELL";
+  const coverage = preliminaryCandidateSide === "BUY" ? buy.maxAchievable : preliminaryCandidateSide === "SELL" ? sell.maxAchievable : Math.max(buy.maxAchievable, sell.maxAchievable);
+  const coverageMin = Math.max(60, policy.minimumCoverage);
+  const coverageCap = maxStatusForCoverage(coverage);
+  if (coverage < coverageMin || coverageCap === "DATA_UNAVAILABLE") {
+    why("LOW_DATA_COVERAGE", `Only ${coverage} of 100 score points are measurable with the data available (needs ${coverageMin})`);
+  }
   const dataUnavailable = codes.length > 0;
 
   type Candidate = { side: Side; score: number; other: number; strategy: StrategyResult };
@@ -226,13 +240,18 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
 
   // --- trade construction for the candidate side (READY, and WATCH / AVOID for reference) ---------------------------
   let plan: TradePlan | null = null;
+  let exitPolicyNetRr: number | null = null;
   if (candidate && typeof f.quote.basisOffset === "number" && Number.isFinite(f.quote.basisOffset) && f.entry.atr) {
     plan = buildTradePlan({
       side: candidate.side, profile: f.profile, referencePrice: f.quote.futuresRef, basisOffset: f.quote.basisOffset, atr: f.entry.atr,
       structuralStopSpot: structuralStops.get(`${candidate.strategy.id}:${candidate.side}`) ?? null, zonesSpot: f.zones,
       lotSize: f.quote.lotSize, tickSize: f.quote.tickSize, cfg,
     });
-    check("Net reward-to-risk after charges", plan.netRewardRisk >= cfg.minimumNetRewardRisk, `${plan.netRewardRisk.toFixed(2)} (min ${cfg.minimumNetRewardRisk}) at target 2`);
+    const exitPolicyRr = rewardRiskAtExitPolicy(plan, f.profile);
+    exitPolicyNetRr = exitPolicyRr.value !== null ? exitPolicyRr.value : plan.netRewardRisk;
+    const minNetRr = cfg.minimumNetRewardRiskByProfile?.[f.profile] ?? cfg.minimumNetRewardRisk;
+    const rrLabel = exitPolicyRr.basis === "T1" ? "at target 1 (EXIT-02)" : "at target 2 (trail/time exit: confirm historical R)";
+    check("Net reward-to-risk after charges", exitPolicyNetRr >= minNetRr, `${exitPolicyNetRr.toFixed(2)} (min ${minNetRr}) ${rrLabel}`);
   }
   // Expected-return view: BUY and SELL evaluated independently - each side's best eligible strategy, its own plan, its
   // own historical outcomes. Information for ranking; it never changes the status, which stays with the gates above.
@@ -242,9 +261,10 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
       const p = buildTradePlan({ side, profile: f.profile, referencePrice: f.quote.futuresRef, basisOffset: f.quote.basisOffset, atr: f.entry.atr, structuralStopSpot: structuralStops.get(`${strat.id}:${side}`) ?? null, zonesSpot: f.zones, lotSize: f.quote.lotSize, tickSize: f.quote.tickSize, cfg });
       const ev = ctx.evidence ? ctx.evidence(strat.id, side, evidenceContext(strat)) : null;
       const hit = ctx.calendar ? eventAhead(ctx.calendar, f.underlying, ctx.now, HOLDING_HOURS[f.profile] ?? 72) : null;
+      const exitTarget = f.profile === "POSITIONAL" ? p.targets[0].level : p.targets[1].level;
       return sideExpectancy({
         side, strategy: { id: strat.id, name: strat.name },
-        plan: { referencePrice: p.referencePrice, stopLoss: p.stopLoss, target: p.targets[1].level, riskPerLot: p.perLot.netLossAtStop, lotSize: f.quote.lotSize },
+        plan: { referencePrice: p.referencePrice, stopLoss: p.stopLoss, target: exitTarget, riskPerLot: p.perLot.netLossAtStop, lotSize: f.quote.lotSize },
         evidence: ev, overnight: f.profile !== "INTRADAY", gap: ctx.gap ?? null,
         eventInWindow: hit ? `${hit.name} (${new Date(hit.t).toISOString().slice(0, 16).replace("T", " ")} UTC)` : null,
       });
@@ -299,30 +319,42 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
       if (cutoff) { why("ENTRY_CUTOFF", `No new ${f.profile.toLowerCase()} entries from ${cutoff} IST - the fill would take the overnight gap; next session`); pending.push("cutoff"); }
       if (c.score - c.other < cfg.minimumDirectionScoreGap) { why("DIRECTION_GAP", `${c.side}: only ${(c.score - c.other).toFixed(1)} points ahead of ${c.side === "BUY" ? "SELL" : "BUY"} (needs ${cfg.minimumDirectionScoreGap})`); pending.push("gap"); }
       // Important checks a candidate fails = AVOID (with the reason), whatever its score.
-      const avoidChecks: Array<[string, ReasonCode]> = [["Liquidity (bid/ask spread)", "LOW_LIQUIDITY"], ["Net reward-to-risk after charges", "POOR_RISK_REWARD"], ["No high-impact event in the window", "EVENT_RISK"], ["Expiry rules", "EXPIRY_RISK"], ["Risk kill switch off", "RISK_KILL_SWITCH"], [MARKET_TREND_CHECK, "AGAINST_MARKET_TREND"], [EVENT_AHEAD_CHECK, "EVENT_IN_HOLDING_WINDOW"], [VIX_CHECK, "VIX_RISING"]];
+      const avoidChecks: Array<[string, ReasonCode]> = [["Liquidity (bid/ask spread)", "LOW_LIQUIDITY"], ["Net reward-to-risk after charges", "POOR_RISK_REWARD"], ["No high-impact event in the window", "EVENT_RISK"], ["Expiry rules", "EXPIRY_RISK"], ["Risk kill switch off", "RISK_KILL_SWITCH"], [CONTRACT_HORIZON_CHECK, "EXPIRY_UNSUITABLE"], [MARKET_TREND_CHECK, "AGAINST_MARKET_TREND"], [EVENT_AHEAD_CHECK, "EVENT_IN_HOLDING_WINDOW"], [VIX_CHECK, "VIX_RISING"]];
       let avoid = false;
       for (const [n, code] of avoidChecks) { const k = byName(n); if (k?.passed === false) { avoid = true; why(code, `${n}: ${k.detail}`); } }
       if (avoid) status = "AVOID";
+      else if (coverageCap === "EMERGING") { status = "EMERGING"; why("LOW_DATA_COVERAGE", `Data coverage ${coverage}% caps status at EMERGING (needs 90% for READY)`); }
       else if (pending.length === 0) {
         // Technically ready - the strategy's historical validation decides (spec §8: a strong setup on a failed
         // configuration must not be READY).
-        backtest = ctx.evidence ? ctx.evidence(c.strategy.id, c.side, evidenceContext(c.strategy)) : null;
-        if (!paused && notPermitted(c)) { status = "WATCH"; research = inFocus(c, backtest); why("STRATEGY_NOT_PERMITTED", `${c.strategy.id} ${c.side} (${f.profile.toLowerCase()}) is not enabled for recommendations - research / investigation only`); }
-        else if (paused) { status = "WATCH"; research = true; why("PROFILE_PAUSED", `${f.profile.toLowerCase()} suggestions are paused - this style lost money in past testing; paper tracked only`); }
-        else if (!backtest && ctx.researchReplay) { status = "READY"; why("RESEARCH_REPLAY_ONLY", "Unvalidated candidate included for historical research; never an actionable live signal"); }
-        else if (!backtest && !cfg.evidenceGate?.enabled) { status = "READY"; why("ALL_CHECKS_PASSED", "All technical and risk checks passed"); }
-        else if (!backtest) { status = "WATCH"; research = inFocus(c); why("INSUFFICIENT_VALIDATION", "No validation record is available; strategy lifecycle is not VALIDATED"); }
+        if (coverageCap === "WATCH") { status = "WATCH"; why("LOW_DATA_COVERAGE", `Data coverage ${coverage}% caps status at WATCH (needs 90% for READY)`); }
         else {
-          check("Historical validation", backtest.passed, backtest.detail);
-          if (backtest.passed && backtest.verdict === "VALIDATED") { status = "READY"; why("VALIDATED", backtest.detail); }
-          else if (backtest.verdict === "FAILED") { status = "AVOID"; why("NEGATIVE_HISTORICAL_EXPECTANCY", backtest.detail); }
-          else { status = "WATCH"; research = inFocus(c, backtest); why("INSUFFICIENT_VALIDATION", backtest.detail); }
+          backtest = ctx.evidence ? ctx.evidence(c.strategy.id, c.side, evidenceContext(c.strategy)) : null;
+          if (!paused && notPermitted(c)) { status = "WATCH"; research = inFocus(c, backtest); why("STRATEGY_NOT_PERMITTED", `${c.strategy.id} ${c.side} (${f.profile.toLowerCase()}) is not enabled for recommendations - research / investigation only`); }
+          else if (paused) { status = "WATCH"; research = true; why("PROFILE_PAUSED", `${f.profile.toLowerCase()} suggestions are paused - this style lost money in past testing; paper tracked only`); }
+          else if (!backtest && ctx.researchReplay) { status = "READY"; why("RESEARCH_REPLAY_ONLY", "Unvalidated candidate included for historical research; never an actionable live signal"); }
+          else if (!backtest && !cfg.evidenceGate?.enabled) { status = "READY"; why("ALL_CHECKS_PASSED", "All technical and risk checks passed"); }
+          else if (!backtest) { status = "WATCH"; research = inFocus(c); why("INSUFFICIENT_VALIDATION", "No validation record is available; strategy lifecycle is not VALIDATED"); }
+          else {
+            check("Historical validation", backtest.passed, backtest.detail);
+            if (backtest.passed && backtest.verdict === "VALIDATED") { status = "READY"; why("VALIDATED", backtest.detail); }
+            else if (backtest.verdict === "FAILED") { status = "AVOID"; why("NEGATIVE_HISTORICAL_EXPECTANCY", backtest.detail); }
+            else { status = "WATCH"; research = inFocus(c, backtest); why("INSUFFICIENT_VALIDATION", backtest.detail); }
+          }
         }
       }
+      else if (coverageCap === "WATCH") { why("LOW_DATA_COVERAGE", `Data coverage ${coverage}% caps status at WATCH (needs 90% for READY)`); }
     }
   }
   /** The candidate's validation record (any status) - shown in the drawer; only READY uses it as the gate. */
   const candidateEvidence: BacktestEvidence | null = backtest ?? (candidate && ctx.evidence ? ctx.evidence(candidate.strategy.id, candidate.side, evidenceContext(candidate.strategy)) : null);
+  // V2.3 central validation engine: the futures lifecycle rests on spot-proxy replays, so it maps to PRELIMINARY at most;
+  // under VALIDATION_GATE=ENFORCE a READY without an actionable status is held at WATCH (research replays excepted).
+  const centralValidation = candidate && !ctx.researchReplay
+    ? futuresValidation({ strategyId: candidate.strategy.id, version: candidate.strategy.version ?? 1, lifecycle: candidateEvidence?.lifecycle ?? null, verdict: candidateEvidence?.verdict ?? null, passed: candidateEvidence?.passed ?? false, trades: candidateEvidence?.trades ?? null, finishedAt: candidateEvidence?.testedAt ? Date.parse(candidateEvidence.testedAt) : null, now: ctx.now })
+    : null;
+  const centralHold = centralValidation ? validationHold(centralValidation) : null;
+  if (centralHold && status === "READY") { status = "WATCH"; research = true; why("STRATEGY_NOT_VALIDATED", centralHold); }
   const side: Side | null = status === "READY" && candidate ? candidate.side : null;
   const strategy = side ? candidate!.strategy : null;
   // Backward-compatible status for existing consumers (predictions log, paper trading, older UI).
@@ -436,7 +468,7 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
     requiredMargin: null,
     plannedRisk: plan ? plan.perLot.plannedRisk : null,
     stressedLoss: plan ? plan.perLot.stressedLoss : null,
-    netRewardRisk: plan ? Math.round(plan.netRewardRisk * 100) / 100 : null,
+    netRewardRisk: plan ? Math.round((exitPolicyNetRr ?? plan.netRewardRisk) * 100) / 100 : null,
     scenarioPerLot: plan ? { netProfitAtTarget1: plan.perLot.netProfitAtTarget1, netProfitAtTarget2: plan.perLot.netProfitAtTarget2, netProfitAtTarget3: plan.perLot.netProfitAtTarget3, netLossAtStop: plan.perLot.netLossAtStop } : null,
     rewardRiskByTarget: plan ? plan.rewardRiskByTarget : null,
     profitability: plan ? profitabilityOf(plan, candidate!.side, f.quote.lotSize, cfg.slippageBpsEstimate) : null,
@@ -467,7 +499,7 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
     oiClassification: f.oi.daily,
     supportingFactors: chosen ? chosen.supporting : [],
     contradictoryFactors: chosen ? chosen.contradictory : [],
-    missingFactors: buy.missing,
+    missingFactors: chosen ? chosen.missing : buy.missing,
     riskChecks: checks,
     rejectionReasons: side ? [] : reasons,
     classification: {
@@ -479,6 +511,7 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
       engineLabel: engineLabelOf(),
     },
     validationEvidence: candidateEvidence,
+    ...(centralValidation && validationLabel(centralValidation) ? { centralValidation: validationLabel(centralValidation)! } : {}),
     strategies: results,
     scores: { buy, sell },
     forecastHorizon: plugin ? plugin.holdingPeriod[f.profile] : PROFILE_TIMEFRAMES[f.profile].entry,

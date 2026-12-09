@@ -250,6 +250,14 @@ export const env = {
    * runs and no account is touched until it is explicitly turned on. Even then it
    * acts only for users who opted in (tradeAlertPrefs.autoPilotEnabled).
    */
+  validation: {
+    /** V2.3 central validation gate on live recommendations: LABEL (default) | ENFORCE | OFF - see validationGate.ts. */
+    gateMode: optionalEnv("VALIDATION_GATE", "LABEL"),
+  },
+  scoring: {
+    /** V2.3 OPT-01: LEGACY (default) or NORMALIZED_RESEARCH (normalised options score gates READY / WATCH at research cut-offs). */
+    optionsScoreMode: optionalEnv("OPTIONS_SCORE_MODE", "LEGACY"),
+  },
   autoPilot: {
     enabled: optionalEnv("AUTO_PILOT_ENABLED", "false") === "true",
     intervalMs: Number(optionalEnv("AUTO_PILOT_INTERVAL_MS", "15000")),
@@ -275,6 +283,19 @@ export const env = {
     maxAutoWatch: Number(optionalEnv("AUTO_PILOT_MAX_AUTO_WATCH", "0")),
     /** Day's loss (realized + open) that pauses a user's buying until the next session: % of accountCapital ... */
     dailyLossPercent: Number(optionalEnv("AUTO_PILOT_DAILY_LOSS_PERCENT", "2")),
+    /**
+     * V2.3 AP-07/08 circuit breakers (circuitBreaker.ts): ENFORCE blocks new entries in a tripped scope (account,
+     * strategy, instrument, global) - open positions keep their protection and exits; OBSERVE only logs; OFF skips.
+     * Thresholds are operational safety assumptions (RESEARCH_PENDING), overridable with CIRCUIT_BREAKER_LIMITS_JSON.
+     */
+    circuitBreakers: (["ENFORCE", "OBSERVE", "OFF"].includes(optionalEnv("AUTO_PILOT_CIRCUIT_BREAKERS", "ENFORCE")) ? optionalEnv("AUTO_PILOT_CIRCUIT_BREAKERS", "ENFORCE") : "ENFORCE") as "ENFORCE" | "OBSERVE" | "OFF",
+    circuitBreakerLimitsJson: optionalEnv("CIRCUIT_BREAKER_LIMITS_JSON", ""),
+    /** Administrator emergency stop: no new auto-pilot entries of any kind (exits continue). */
+    emergencyStop: optionalEnv("AUTO_PILOT_EMERGENCY_STOP", "false") === "true",
+    /** V2.3 AP-02 duplicate-signal protection: one entry per market-opportunity identity (rollback: false). */
+    /** V2.3 AP-01/08: log the entries a suspended strategy would take as hidden SHADOW_PAPER rows (no user P&L). Rollback: false. */
+    shadowTrack: optionalEnv("AUTO_PILOT_SHADOW_TRACK", "true") === "true",
+    duplicateSignalGuard: optionalEnv("AUTO_PILOT_DUPLICATE_SIGNAL_GUARD", "true") === "true",
     /**
      * GAP_FADE paper experiment (autoPilot.gapFadeSignal): trader types it runs for (empty = off) and the indices it
      * trades. A year of 5-minute data (Nov 2025 - Oct 2026) had it profitable in both halves on NIFTY, BANKNIFTY and
@@ -391,9 +412,18 @@ export const env = {
     minDataQuality: Number(optionalEnv("MIN_DATA_QUALITY", "0.6")),
     /** Below this data-quality score an opportunity can be WATCH at best, never READY. */
     readyDataQuality: Number(optionalEnv("READY_DATA_QUALITY", "0.85")),
+    /**
+     * V2.2 s11: oldest bid/ask (its own quote time, not the last print) any leg may carry for READY. Older -> READY is
+     * removed on that scan. Initial research limit; to be checked against the measured Upstox feed lag.
+     */
+    readyQuoteMaxAgeMs: Number(optionalEnv("READY_QUOTE_MAX_AGE_MS", "5000")),
+    /** V2.2 s11: largest spread between the legs' quote times for a multi-leg READY (quotes must be synchronised). */
+    readyMultiLegSyncMs: Number(optionalEnv("READY_MULTI_LEG_SYNC_MS", "2000")),
     /** Largest share of account capital one cash-equity (delivery) setup may use, % - Market Lab's book held 10 x 10%. */
     equityMaxPositionPercent: Number(optionalEnv("EQUITY_MAX_POSITION_PERCENT", "10")),
     riskFreeRate: Number(optionalEnv("RISK_FREE_RATE", "0.065")),
+    /** V2.3 OPT-04/05: model pricing reads dated reference rates and dividend yields (pricingInputs.ts). false = pre-V2.3 (RISK_FREE_RATE, q = 0). */
+    pricingReferenceInputs: optionalEnv("PRICING_REFERENCE_INPUTS", "true") === "true",
     /** Extra slippage beyond crossing the bid/ask, as % of each leg's price. */
     slippagePercent: Number(optionalEnv("SLIPPAGE_PERCENT", "0.5")),
   },
@@ -401,7 +431,8 @@ export const env = {
   // NSE F&O option charges. Rates change - keep these current from the
   // exchange/broker rate card rather than trusting the defaults.
   charges: {
-    sttSellPercent: Number(optionalEnv("CHARGE_STT_SELL_PERCENT", "0.1")),
+    /** Options STT on the sell premium: 0.15% since 1 Apr 2026 (was 0.1%; V2.3 DATA-04, chargeSchedule.ts). */
+    sttSellPercent: Number(optionalEnv("CHARGE_STT_SELL_PERCENT", "0.15")),
     stampDutyBuyPercent: Number(optionalEnv("CHARGE_STAMP_DUTY_BUY_PERCENT", "0.003")),
     exchangeTxnPercent: Number(optionalEnv("CHARGE_EXCHANGE_TXN_PERCENT", "0.03503")),
     sebiFeePercent: Number(optionalEnv("CHARGE_SEBI_FEE_PERCENT", "0.0001")),
@@ -502,6 +533,19 @@ export const env = {
     maxUnderlyingLoss: Number(optionalEnv("MAX_UNDERLYING_LOSS", "60000")),
     /** Summed max loss of ALL open tracked trades (§53 portfolio limit). */
     maxPortfolioLoss: Number(optionalEnv("MAX_PORTFOLIO_LOSS", "150000")),
+    /** V2.3 VAL-05 (operational assumptions, RESEARCH_PENDING): correlated index group and same-direction budgets. */
+    maxCorrelatedGroupLoss: Number(optionalEnv("MAX_CORRELATED_GROUP_LOSS", "90000")),
+    maxDirectionalLoss: Number(optionalEnv("MAX_DIRECTIONAL_LOSS", "100000")),
+    /** An unknown / unlimited max loss consumes a full per-underlying budget instead of Rs 0 (rollback: false). */
+    unknownLossAsLimit: optionalEnv("RISK_UNKNOWN_LOSS_AS_LIMIT", "true") === "true",
+    /**
+     * V2.3 VAL-05 consolidated portfolio view (portfolioView.ts) gates new entries: combined +/-10% stress loss, margin
+     * utilisation, overnight max loss and physical-settlement exposure (operational assumptions; rollback: false).
+     */
+    consolidatedView: optionalEnv("RISK_CONSOLIDATED_VIEW", "true") === "true",
+    maxPortfolioStressLoss: Number(optionalEnv("MAX_PORTFOLIO_STRESS_LOSS", "150000")),
+    maxMarginUtilisationPercent: Number(optionalEnv("MAX_MARGIN_UTILISATION_PERCENT", "80")),
+    maxOvernightLoss: Number(optionalEnv("MAX_OVERNIGHT_LOSS", "100000")),
     /** |Net vega| (INR per 1 vol point) the whole book may carry (§51). */
     maxPortfolioVega: Number(optionalEnv("MAX_PORTFOLIO_VEGA", "50000")),
     /** |Delta notional| (INR) allowed in one sector (indices count as one "INDEX" sector) (§51). */

@@ -1,3 +1,5 @@
+import { experimentValidation, validationGateMode, validationHold, validationLabel } from "./validationGate.js";
+import { loadLifecycles, strategyKeyOf } from "./strategySuspension.service.js";
 import { prisma } from "../config/database.js";
 import { env } from "../config/env.js";
 import { logger } from "../utils/logger.js";
@@ -100,8 +102,10 @@ export function settleStep(row: Pick<RadarSignalRow, "experiment" | "optionType"
   const peakPremium = price === null ? row.peakPremium : Math.max(row.peakPremium ?? row.entryPremium, price);
   const peakGain = peakPremium !== null ? peakPremium / row.entryPremium - 1 : null;
   const entry = { optionType: row.optionType as "CE" | "PE", stop: row.indexStop ?? Number.NaN };
-  const rule = row.experiment === "INDICATOR" ? indicatorExit(gain, minutes)
-    : row.experiment === "MIDDAY_MOMENTUM" ? middayMomentumExit(entry, underlying, minutes, gain, peakGain)
+  // A shadow row (SHADOW_<STRATEGY>, V2.3 AP-08) follows its strategy's own exit rule.
+  const experiment = row.experiment.startsWith("SHADOW_") ? row.experiment.slice("SHADOW_".length) : row.experiment;
+  const rule = experiment === "INDICATOR" ? indicatorExit(gain, minutes)
+    : experiment === "MIDDAY_MOMENTUM" ? middayMomentumExit(entry, underlying, minutes, gain, peakGain)
       : gapFadeExit(entry, underlying, minutes);
   return { peakPremium, exit: rule ? { reason: plainExitReason(rule) } : null };
 }
@@ -497,10 +501,16 @@ async function buildView(now: number) {
   const all = allRows.filter((row) => !row.hidden);
   const pastSignals = pastRows.map((row) => ({ id: row.id, tradeDate: row.tradeDate, shownAt: row.shownAt.toISOString(), symbol: row.symbol, experiment: row.experiment, optionType: row.optionType, contract: row.contractLabel,
     verdict: row.verdict, entryPremium: row.entryPremium, exitPremium: row.exitPremium, exitAt: row.exitAt?.toISOString() ?? null, exitReason: row.exitReason, netPnl: row.netPnl }));
+  // V2.3 central validation engine: each signal carries its strategy's trading status (and the auto-pilot lifecycle -
+  // a suspended strategy's signals say so). VALIDATION_GATE=ENFORCE: unvalidated signals are not offered for purchase.
+  const lifecycles = await loadLifecycles().catch(() => new Map<string, { state: string }>());
+  const validationOf = (experiment: string) => experimentValidation({ source: experiment, lifecycleState: lifecycles.get(strategyKeyOf(experiment))?.state ?? null, now });
+  const enforce = validationGateMode() === "ENFORCE";
   const todaySignals = todayRows.map((row) => {
     const price = row.status === "OPEN" ? row.lastPremium : row.exitPremium;
     const buyUntil = buyUntilFor(row);
-    const canStillBuy = row.status === "OPEN" && now < buyUntil.getTime() && (price === null || price <= row.entryPremium * (1 + MAX_CHASE));
+    const validation = validationOf(row.experiment);
+    const canStillBuy = row.status === "OPEN" && now < buyUntil.getTime() && (price === null || price <= row.entryPremium * (1 + MAX_CHASE)) && !(enforce && validationHold(validation));
     return {
       id: row.id, symbol: row.symbol, experiment: row.experiment, optionType: row.optionType, contract: row.contractLabel, lotSize: row.lotSize, shownAt: row.shownAt.toISOString(),
       entryPremium: row.entryPremium, targetPremium: row.targetPremium, stopPremium: row.stopPremium, indexStop: row.indexStop, verdict: row.verdict, status: row.status,
@@ -508,11 +518,15 @@ async function buildView(now: number) {
       pnl: row.status === "OPEN" ? (price !== null ? signalNet(row.entryPremium, price, row.lotSize) : null) : row.netPnl,
       action: row.status === "OPEN" ? "HOLD" : "EXITED", exitReason: row.exitReason, exitAt: row.exitAt?.toISOString() ?? null,
       buyUntil: buyUntil.toISOString(), canStillBuy, maxBuyPrice: r2(row.entryPremium * (1 + MAX_CHASE)),
+      ...(validationLabel(validation) ? { validation: validationLabel(validation)! } : {}),
     };
   });
-  const signals = reconcileLiveSignalsWithToday(data.signals, todayAll, now);
+  const signals = reconcileLiveSignalsWithToday(data.signals, todayAll, now).map((sig) => {
+    const validation = validationOf(sig.experiment);
+    return validationLabel(validation) ? { ...sig, validation: validationLabel(validation)!, ...(enforce && validationHold(validation) ? { notValidated: validationHold(validation) } : {}) } : sig;
+  });
   return { asOf: data.asOf, minutesIst: data.minutesIst, nextChance: nextChance(istMinutes(now), tradeDate), nextCheck: nextCheckInfo(istMinutes(now), tradeDate), dataStatus: data.dataStatus, eventToday: data.eventToday, guide: MONEY_GUIDE, signals, todaySignals, pastSignals,
-    record: { ...radarRecord(all, tradeDate), losingStreak: losingStreak(all), hidden: hiddenRecord(allRows.filter((row) => row.hidden)), basis: "Real option quotes from this log, 1 lot after charges - separate from the research numbers (model prices)" } };
+    record: { ...radarRecord(all, tradeDate), losingStreak: losingStreak(all), hidden: hiddenRecord(allRows.filter((row) => row.hidden && !row.experiment.startsWith("SHADOW_"))), basis: "Real option quotes from this log, 1 lot after charges - separate from the research numbers (model prices)" } };
 }
 
 let timer: ReturnType<typeof setInterval> | null = null;

@@ -6,6 +6,7 @@
  */
 import type { MomentumV2Config } from "./config.js";
 import type { Side } from "./engine.js";
+import { profitRetentionFloor } from "../profitProtection.js";
 
 export interface V2Position {
   side: Side;
@@ -55,7 +56,10 @@ export function raiseFloor(pos: V2Position, peak: number, cfg: MomentumV2Config)
   const gain = peak / pos.entry - 1;
   const lift = (value: number, why: V2Position["floorRule"]) => { if (value > floor) { floor = value; rule = why; } };
   if (cfg.rules.breakEven && gain >= cfg.exits.breakEvenArm) lift(pos.entry + pos.costPerUnit, "BREAK_EVEN");
-  if (cfg.rules.trailing) {
+  if (cfg.rules.trailing && cfg.exits.trailMode === "PROFIT_RETENTION") {
+    const floorNow = profitRetentionFloor({ entry: pos.entry, peak, retention: cfg.exits.retention ?? 0.5, costPerUnit: pos.costPerUnit, armAtGain: cfg.exits.retentionArm ?? 0 });
+    if (floorNow !== null) lift(floorNow, "TRAILING");
+  } else if (cfg.rules.trailing) {
     const tier = [...cfg.exits.trail].reverse().find((t) => gain >= t.arm);
     if (tier) lift(peak * (1 - tier.giveback), "TRAILING");
   } else if (gain >= 0.2) {

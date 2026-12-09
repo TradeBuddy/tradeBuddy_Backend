@@ -158,6 +158,8 @@ export interface SupportResistanceDto {
 }
 
 export interface PayoffDto {
+  /** V2.3 OPT-03: EXACT_EXPIRY (same-expiry, piecewise-linear) or SCENARIO_ESTIMATE (calendar / diagonal model estimate). */
+  payoffBasis?: "EXACT_EXPIRY" | "SCENARIO_ESTIMATE";
   /** Negative = net debit paid, positive = net credit received. In rupees, already scaled by lot size. */
   netPremium: number;
   /** A positive rupee figure, or null = theoretically unlimited (PRD §8 footnote: naked short straddle/strangle - a large adverse move has no loss cap). */
@@ -237,6 +239,18 @@ export interface ScoredOpportunityDto {
   /** 0-100, after the event-risk penalty and personalization adjustment. */
   score: number;
   scoreBreakdown: ScoreBreakdownDto;
+  /** V2.3 OPT-01: authoritative normalized score (fixed denominator, penalties after) - reported, not yet the gate. */
+  normalizedScore?: number;
+  /** V2.3 central validation engine: this strategy's trading status (validationGate.ts); absent when VALIDATION_GATE=OFF. */
+  validation?: import("../services/validationGate.js").RecommendationValidation;
+  /** V2.3 OPT-01: the production (pre-normalisation) score, kept whichever score gates. */
+  legacyScore?: number;
+  /** Which score drives READY / WATCH (OPTIONS_SCORE_MODE). */
+  scoreMode?: "LEGACY" | "NORMALIZED_RESEARCH";
+  /** Status the normalised score would give at the research cut-offs (comparison; the gate only in NORMALIZED_RESEARCH). */
+  normalizedStatus?: "READY" | "WATCH" | "EMERGING";
+  /** V2.3 OPT-07: technical setup score only (no penalties, no history, no data-quality scaling), 0-100. */
+  technicalScore?: number;
   eventRisk: EventRiskDto | null;
   /** Deterministic lifecycle state derived from the current adjusted score. */
   status: "EMERGING" | "WATCH" | "READY";

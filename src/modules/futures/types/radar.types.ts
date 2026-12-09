@@ -15,10 +15,10 @@ export type ReasonCode =
   | "STALE_QUOTE" | "INSUFFICIENT_HISTORY" | "NO_ATR" | "NO_BASIS" | "LOW_DATA_COVERAGE"
   | "NO_STRATEGY_CONDITIONS" | "SCORE_BELOW_WATCH" | "SCORE_BELOW_READY" | "DIRECTION_GAP" | "CONFLICTING_SIGNALS"
   | "LOW_LIQUIDITY" | "POOR_RISK_REWARD" | "EVENT_RISK" | "EXPIRY_RISK" | "NEGATIVE_HISTORICAL_EXPECTANCY"
-  | "INSUFFICIENT_VALIDATION" | "VALIDATED" | "ALL_CHECKS_PASSED" | "RESEARCH_REPLAY_ONLY" | "MARGIN_NOT_CHECKED" | "EXPIRY_UNKNOWN"
+  | "INSUFFICIENT_VALIDATION" | "STRATEGY_NOT_VALIDATED" | "VALIDATED" | "ALL_CHECKS_PASSED" | "RESEARCH_REPLAY_ONLY" | "MARGIN_NOT_CHECKED" | "EXPIRY_UNKNOWN"
   | "MARKET_SESSION_CLOSED" | "INTRADAY_CUTOFF" | "ENTRY_CUTOFF" | "AWAITING_CONFIRMATION" | "RISK_KILL_SWITCH" | "INVALID_CONTRACT" | "NEUTRAL_BIAS"
   | "AGAINST_MARKET_TREND" | "PROFILE_PAUSED" | "EVENT_IN_HOLDING_WINDOW" | "VIX_RISING" | "STRATEGY_NOT_PERMITTED"
-  | "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL";
+  | "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL" | "EXPIRY_UNSUITABLE";
 
 export interface Classification {
   direction: Direction;
@@ -333,6 +333,8 @@ export interface FuturesPrediction {
   buyGate?: { allowed: boolean; reasons: Array<{ code: "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL"; message: string }>; minimumCapital: number | null } | null;
   /** The candidate strategy's validation record for any status (READY uses `backtest` as the gate). */
   validationEvidence?: BacktestEvidence | null;
+  /** V2.3 central validation engine: trading status of the candidate strategy (validationGate.ts). */
+  centralValidation?: import("../../../services/validationGate.js").RecommendationValidation;
   /** Spec §18 separate risk assessments (set per request). */
   riskAssessment?: RiskAssessment;
   /** Last closed entry-timeframe candle the analysis used. */

@@ -3,7 +3,8 @@ import { istDateKey } from "../../../utils/marketHours.js";
 import { keyForUnderlyingSymbol } from "../../../services/instrumentRegistry.js";
 import { calendarDaysToExpiry } from "../calculations/core.js";
 import * as repo from "../repositories/futuresInstrument.repository.js";
-import type { ContractMonth, FuturesContractDto, FuturesSegment } from "../types/marketData.types.js";
+import type { ContractMonth, FuturesContractDto, FuturesQuoteDto, FuturesSegment } from "../types/marketData.types.js";
+import type { Profile } from "../strategies/types.js";
 
 /**
  * Futures contract universe (spec §7). Discovered from the synced instrument master - expiry, lot size and tick size
@@ -74,6 +75,84 @@ let cache: { at: number; day: string; contracts: FuturesContractDto[] } | null =
 
 export function resetCache(): void {
   cache = null;
+}
+
+/**
+ * Expiry-aware live contract selection (V2.2 s4): prefers CURRENT unless it is in the rollover/expiry window for the
+ * trading style (`INTRADAY` on expiry day when disallowed, `SWING`/`POSITIONAL` with <= 2 trading sessions left) AND
+ * `NEXT` passes quote freshness, bid-ask spread, and non-zero volume/OI checks. Never switches to an illiquid NEXT.
+ */
+export function selectPreferredFuturesContract(
+  contracts: FuturesQuoteDto[],
+  profile: Profile,
+  limits: { maxSpreadPercent: number; allowExpiryDayEntry: boolean; rolloverTradingDays?: number },
+  tradingDaysFn: (expiry: string, now: number) => number | null,
+  now: number
+): FuturesQuoteDto | null {
+  if (contracts.length === 0) return null;
+  const sorted = [...contracts].sort((a, b) => a.expiry.localeCompare(b.expiry));
+  const current = sorted.find((c) => c.contractMonth === "CURRENT") ?? sorted[0];
+  const next = sorted.find((c) => c.contractMonth === "NEXT") ?? null;
+  if (!next) return current;
+
+  const tdte = tradingDaysFn(current.expiry, now);
+  const rolloverBuffer = limits.rolloverTradingDays ?? 2;
+  const currentNeedsRoll =
+    tdte !== null && (profile === "INTRADAY" ? tdte <= 0 && !limits.allowExpiryDayEntry : tdte <= rolloverBuffer);
+  if (!currentNeedsRoll) return current;
+
+  const nextLiquid =
+    next.fresh &&
+    next.spreadPct !== null &&
+    next.spreadPct <= limits.maxSpreadPercent &&
+    ((next.volume ?? 0) > 0 || (next.oi ?? 0) > 0);
+
+  return nextLiquid ? next : current;
+}
+
+/**
+ * V2.3 FUT-01: intended holding period per style, in exchange trading sessions - taken from the LIVE signal tracking
+ * windows (futuresSignal.service signalDeadline: INTRADAY = same session, SWING = 14 calendar days ~ 10 sessions,
+ * POSITIONAL = 42 calendar days ~ 30 sessions). The live strategies do not roll a position, so the contract must
+ * outlive the whole window plus a safety buffer.
+ */
+export const INTENDED_HOLDING_SESSIONS: Record<Profile, number> = { INTRADAY: 0, SWING: 10, POSITIONAL: 30 };
+export const EXPIRY_SAFETY_BUFFER_SESSIONS = 2;
+
+export interface ContractVerdict { contract: FuturesQuoteDto; ok: boolean; reasons: string[]; tradingSessionsToExpiry: number | null; requiredSessions: number }
+
+/**
+ * V2.3 FUT-01 / FUT-02: each contract judged on its own - expiry vs the required duration (holding + buffer, on the
+ * exchange calendar), quote freshness, bid-ask spread and activity (volume / OI). Margin is checked separately
+ * (BRK-MARGIN). Returns the nearest contract that passes, or null with every contract's reasons: no contract is forced.
+ */
+export function selectContractForHorizon(
+  contracts: FuturesQuoteDto[],
+  profile: Profile,
+  limits: { maxSpreadPercent: number; allowExpiryDayEntry: boolean; bufferSessions?: number; holdingSessions?: number },
+  tradingDaysFn: (expiry: string, now: number) => number | null,
+  now: number
+): { contract: FuturesQuoteDto | null; verdicts: ContractVerdict[]; reason: string | null } {
+  const holding = limits.holdingSessions ?? INTENDED_HOLDING_SESSIONS[profile];
+  const buffer = profile === "INTRADAY" ? 0 : limits.bufferSessions ?? EXPIRY_SAFETY_BUFFER_SESSIONS;
+  const required = holding + buffer;
+  const verdicts = [...contracts].sort((a, b) => a.expiry.localeCompare(b.expiry)).map((c): ContractVerdict => {
+    const reasons: string[] = [];
+    const tdte = tradingDaysFn(c.expiry, now);
+    if (tdte === null) reasons.push("trading sessions to expiry unknown");
+    else if (profile === "INTRADAY") { if (tdte <= 0 && !limits.allowExpiryDayEntry) reasons.push("expiry day: no new intraday entries"); }
+    else if (tdte < required) reasons.push(`${tdte} trading sessions to expiry < ${required} required (${holding} holding + ${buffer} buffer)`);
+    if (!c.fresh) reasons.push("quote not fresh");
+    if (c.spreadPct === null || !(c.spreadPct <= limits.maxSpreadPercent)) reasons.push(c.spreadPct === null ? "no bid/ask spread" : `spread ${c.spreadPct.toFixed(3)}% > ${limits.maxSpreadPercent}%`);
+    if (!((c.volume ?? 0) > 0 || (c.oi ?? 0) > 0)) reasons.push("no volume or open interest");
+    return { contract: c, ok: reasons.length === 0, reasons, tradingSessionsToExpiry: tdte, requiredSessions: required };
+  });
+  const pick = verdicts.find((v) => v.ok) ?? null;
+  return {
+    contract: pick?.contract ?? null,
+    verdicts,
+    reason: pick ? null : `No suitable futures contract is available for this trading horizon: ${verdicts.map((v) => `${v.contract.contractMonth} ${v.contract.expiry} - ${v.reasons.join(", ")}`).join("; ") || "no contracts listed"}`,
+  };
 }
 
 /** Current contract universe, cached for 10 minutes and refreshed at the IST date change. */

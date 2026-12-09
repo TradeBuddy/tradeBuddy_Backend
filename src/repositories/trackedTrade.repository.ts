@@ -47,6 +47,24 @@ export async function findOpenByUser(userId: string): Promise<TrackedTrade[]> {
   }
 }
 
+/** Entered trades opened today (IST), including closed ones - ensures daily max-loss budget counts closed trades too. */
+export async function findTodayEnteredByUser(userId: string, now = Date.now()): Promise<TrackedTrade[]> {
+  try {
+    const istDayStart = new Date(new Date(now + 19_800_000).toISOString().slice(0, 10) + "T00:00:00+05:30");
+    return await prisma.trackedTrade.findMany({
+      where: {
+        userId,
+        tradeState: "ENTERED",
+        OR: [{ status: { in: OPEN_STATUSES } }, { openedAt: { gte: istDayStart } }],
+      },
+      orderBy: { openedAt: "desc" },
+    });
+  } catch (error) {
+    logger.error({ error, userId }, "Failed to load today entered trades");
+    throw new DatabaseError("Failed to load tracked trades");
+  }
+}
+
 export async function findByUser(userId: string, limit = 100): Promise<TrackedTrade[]> {
   try {
     return await prisma.trackedTrade.findMany({ where: { userId }, orderBy: { openedAt: "desc" }, take: limit });
@@ -95,6 +113,19 @@ export async function findClosedSince(since: Date, userIds: string[]): Promise<T
     logger.error({ error }, "Failed to load trades closed today");
     throw new DatabaseError("Failed to load tracked trades");
   }
+}
+
+/**
+ * Closed entered positions since `since`, minimal fields - circuit-breaker statistics (V2.3 AP-07). `sources` filters
+ * sourceStrategy (all users); `userId` limits to one account. Throws on DB failure (callers fail closed).
+ */
+export async function findClosedForBreakers(where: { since: Date; userId?: string; sources?: string[] }): Promise<Array<Pick<TrackedTrade, "id" | "userId" | "underlyingSymbol" | "strategy" | "sourceStrategy" | "closedAt" | "realizedPnl" | "chargesEstimate" | "openedAt">>> {
+  return prisma.trackedTrade.findMany({
+    where: { tradeState: "EXITED", closedAt: { gte: where.since }, ...(where.userId ? { userId: where.userId } : {}), ...(where.sources ? { sourceStrategy: { in: where.sources } } : {}) },
+    select: { id: true, userId: true, underlyingSymbol: true, strategy: true, sourceStrategy: true, closedAt: true, realizedPnl: true, chargesEstimate: true, openedAt: true },
+    orderBy: { closedAt: "asc" },
+    take: 5000,
+  });
 }
 
 /** @deprecated kept for older callers - same set as findMonitorable. */

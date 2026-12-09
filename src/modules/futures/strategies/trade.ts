@@ -130,3 +130,20 @@ export function buildTradePlan(input: {
     notes,
   };
 }
+
+/**
+ * Reward-to-risk measured where the profile's exit policy actually exits (Rulebook V2 audit, 2026-12-09). The live
+ * gate (engine.ts "Net reward-to-risk after charges") uses netRewardRisk = T2 for every profile, but the adopted exit
+ * rules are: Positional takes profit at T1 (EXIT-02), Intraday trails 1.5 ATR (EXIT-04, no fixed target) and Swing
+ * exits on time after 7 market hours (EXIT-06, no fixed target). A T2 figure overstates the reward of a trade that
+ * exits at T1, and is not a reward at all for a trailing / time exit, whose realised R can only come from evidence
+ * (the strategy's historical expectancy in R). Pure; NOT wired into the live gate - PROPOSED, pending approval.
+ */
+export function rewardRiskAtExitPolicy(plan: Pick<TradePlan, "rewardRiskByTarget">, profile: Profile): { value: number | null; basis: "T1" | "EVIDENCE_REQUIRED"; note: string } {
+  if (profile === "POSITIONAL") return { value: plan.rewardRiskByTarget[0], basis: "T1", note: "Positional exits at T1 (EXIT-02) - reward measured at T1" };
+  return {
+    value: null,
+    basis: "EVIDENCE_REQUIRED",
+    note: profile === "INTRADAY" ? "Intraday trails 1.5 ATR (EXIT-04) - no fixed target; use the strategy's historical average R" : "Swing exits on time after 7 market hours (EXIT-06) - no fixed target; use the strategy's historical average R",
+  };
+}

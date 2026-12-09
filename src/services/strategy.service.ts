@@ -34,7 +34,7 @@ import { keyForUnderlyingSymbol, setKnownLevels } from "./instrumentRegistry.js"
 import { getActiveNews, getRecentNews } from "./news.service.js";
 import { isCandidate, liveDirectionTracker } from "./directionTracker.service.js";
 import { assessSignals, opportunityQuality, radarDecision, type RejectionCategory, type SignalAssessmentDto } from "./signalAssessment.service.js";
-import { computePayoff, computeStressTest, estimateTransactionCost, type StressTestDto } from "./payoff.service.js";
+import { computePayoff, computeStressTest, estimateTransactionCost, evaluatePnLAtPrice, type StressTestDto } from "./payoff.service.js";
 import type { OptionChainRowDto } from "../models/optionChain.model.js";
 import {
   BEAR_STATES,
@@ -58,16 +58,20 @@ import { evaluateRiskBudget } from "./riskBudget.js";
 import * as marketService from "./market.service.js";
 import { evaluateEquitySetup } from "./equitySetup.js";
 import { marketAbove200, relativeStrength, trendTemplate } from "./swingRules.js";
-import { assignSetupRoles, entryTriggerFor, opportunityRadarStatus, overallStatusWithEquity, positionSizingFor, radarStatusFor, restrictionFor } from "./radarOutput.js";
+import { assignSetupRoles, capitalRiskLimits, entryTriggerFor, opportunityRadarStatus, overallStatusWithEquity, positionSizingFor, radarStatusFor, restrictionFor } from "./radarOutput.js";
 import { chooseStructure, compareOpportunities, computeExpectedEdge, rankOpportunities, structureKeyFor, type EdgeHorizon, type ExpectedEdgeDto, type Incumbents } from "./opportunityRanking.js";
 import { isSchemaCurrent } from "./schemaState.js";
 import { liveBarStore } from "./intradayBars.service.js";
 import * as trackedTradeRepository from "../repositories/trackedTrade.repository.js";
 import { scoreOpportunity } from "./scoring.service.js";
+import { applyScoreMode, scoreStatus, statusCutoffs } from "./optionsScoreMode.js";
+import { candidateBreaches, stressFromScenarios, viewPositionFromTrade } from "./portfolioView.js";
+import { optionsValidation, validationHold, validationLabel } from "./validationGate.js";
+import { OPEN_STATUSES } from "../repositories/trackedTrade.repository.js";
 import { predict } from "./predictionEngine.service.js";
 import { buildAdvice } from "./advice.service.js";
-import { STRATEGY_CATALOG, STRATEGY_LABELS, isShortVolatility, strategyBias } from "./strategyCatalog.js";
-import { provenStrategiesFor } from "./strategyEvidence.service.js";
+import { STRATEGY_CATALOG, STRATEGY_LABELS, isShortVolatility, poorlyBounded, strategyBias } from "./strategyCatalog.js";
+import { getVerdictFor, horizonForTraderType, provenStrategiesFor, scopeOf } from "./strategyEvidence.service.js";
 import { istTimeOn } from "./planClock.js";
 import { TRADER_RULES, traderExpiryBlockReason, traderStrategyBlockReason } from "./traderProfile.js";
 import { firstExpiryOf, holdingBlockReason, holdingHorizon, holdingOutlook } from "./holdingOutlook.js";
@@ -505,7 +509,7 @@ export async function findOpportunity(
     let signals: SignalAssessmentDto | null = null;
     let technicalContext: TechnicalContextDto | null = null;
     let marketState: MarketStateDto | null = null;
-    const readyCutoff = (config.minConfidenceReady ?? 80) + safeMode.readyScoreBoost;
+    const { ready: readyCutoff, watch: watchCutoff } = statusCutoffs(config, safeMode.readyScoreBoost);
     const assess = async (activeEvent: { name: string; riskLevel: string } | null) => {
       if (!prediction) return null;
       return assessSignals({
@@ -689,8 +693,16 @@ export async function findOpportunity(
     const user = preloadedUser !== undefined ? preloadedUser : userId ? await userRepository.findById(userId) : null;
     if (userId && !user) throw new NotFoundError("User not found");
     const riskContext = userId ? await portfolioRiskService.getRiskContext(userId) : null;
-    const openTrades = userId && isSchemaCurrent() ? await trackedTradeRepository.findOpenByUser(userId).catch(() => []) : [];
+    const hasTodayFn = Object.prototype.hasOwnProperty.call(trackedTradeRepository, "findTodayEnteredByUser");
+    const openTrades = userId && isSchemaCurrent()
+      ? (hasTodayFn
+          ? await trackedTradeRepository.findTodayEnteredByUser(userId, now.getTime()).catch(() => [])
+          : await trackedTradeRepository.findOpenByUser(userId).catch(() => []))
+      : [];
 
+    const openViewPositions = openTrades
+      .filter((trade) => OPEN_STATUSES.includes(trade.status))
+      .map((trade) => viewPositionFromTrade(trade as never, (legs, spot, units) => evaluatePnLAtPrice(trade.strategy as StrategyType, legs, spot, units), { intraday: user?.traderType === "INTRADAY_TRADER" || user?.traderType === "SCALPER" }));
     const heldShares = riskContext?.holdings.get(underlyingSymbol.toUpperCase()) ?? riskContext?.holdings.get(underlyingSymbol) ?? 0;
     const lotSize = chain.rows.find((row) => row.call?.lotSize)?.call?.lotSize ?? 1;
     const candidateSet = candidatesForState(marketState);
@@ -817,7 +829,6 @@ export async function findOpportunity(
     const lossLimit = perTradeLossLimit(user?.riskLevel);
     const toClose = minutesToClose(now);
 
-    const watchCutoff = config.minConfidenceWatch ?? 65;
     const opportunities: ScoredOpportunityDto[] = [];
     const unclearReadHeld = unclearReadPersisted(underlyingSymbol, prediction, now.getTime());
 
@@ -831,7 +842,7 @@ export async function findOpportunity(
         reject(strategy, restriction.reason, "RESTRICTED_STRATEGY");
         continue;
       }
-      if (profile.unlimitedRisk && !safeMode.allowUnlimitedRisk) {
+      if (poorlyBounded(profile) && !safeMode.allowUnlimitedRisk) {
         reject(strategy, `Safe mode ${safeMode.level}: unlimited-risk structures are disabled (${safeMode.reasons.join("; ")})`, "MODEL_UNCERTAINTY");
         continue;
       }
@@ -866,7 +877,7 @@ export async function findOpportunity(
           ? { sampleSize: similarCases.decisiveSample, winRatePercent: similarCases.winRate * 100 }
           : await performanceAnalyticsService.getHistoricalWinRate(strategy, condition);
 
-      type Candidate = { legs: StrategyLegDto[]; payoff: PayoffDto; scored: ReturnType<typeof scoreOpportunity>; chain: ChainContext; stressTest: StressTestDto; expectedEdge: ExpectedEdgeDto | null; score: number };
+      type Candidate = { legs: StrategyLegDto[]; payoff: PayoffDto; scored: ReturnType<typeof applyScoreMode<ReturnType<typeof scoreOpportunity>>>; chain: ChainContext; stressTest: StressTestDto; expectedEdge: ExpectedEdgeDto | null; score: number };
       let best: Candidate | null = null;
       const incumbent = incumbents[strategy] ?? null;
       let held: Candidate | null = null;
@@ -881,7 +892,7 @@ export async function findOpportunity(
       // Calendars/diagonals are built across the two expiries, so they only use the nearest as the front leg.
       for (const c of profile.needsBackMonth ? chains.slice(0, 1) : chains) {
         // Unlimited-risk short volatility never goes through a high-impact event.
-        if (c.highEvent && profile.unlimitedRisk && isShortVolatility(strategy) && !profile.requiresHolding) {
+        if (c.highEvent && poorlyBounded(profile) && isShortVolatility(strategy) && !profile.requiresHolding) {
           fail(`High-impact event before expiry (${c.highEvent.name}) - unlimited-risk short volatility is blocked`, "EVENT_RISK", 5);
           continue;
         }
@@ -913,7 +924,7 @@ export async function findOpportunity(
         const candidateContext = {
           emSteps: emStepsOver(Math.max(0, c.daysToExpiry) / 365),
           sentiment,
-          deltaOffset: (optionType: "CE" | "PE", target: number) => offsetForDelta(c.rows, atmIndex, optionType, target, indicators.ltp, Math.max(0, c.daysToExpiry) / 365),
+          deltaOffset: (optionType: "CE" | "PE", target: number) => offsetForDelta(c.rows, atmIndex, optionType, target, indicators.ltp, Math.max(0, c.daysToExpiry) / 365, underlyingSymbol, now.getTime()),
           levelSteps: levelStepsFor(c.rows, indicators.ltp, support, resistance, atmIndex),
         };
 
@@ -991,7 +1002,7 @@ export async function findOpportunity(
             continue;
           }
 
-          const candidateScored = scoreOpportunity({
+          const candidateScored = applyScoreMode(scoreOpportunity({
             strategy,
             legs: candidateLegs.filter((leg) => leg.optionType !== "EQ"),
             payoff: candidatePayoff,
@@ -1008,7 +1019,7 @@ export async function findOpportunity(
             gatedWeights: { oiFlow: getFeatureWeight("OI_FLOW"), pcr: getFeatureWeight("PCR") },
             expiry: c.expiry,
             now,
-          });
+          }));
 
           if (config.minLiquidityScore !== undefined && candidateScored.scoreBreakdown.liquidity < config.minLiquidityScore) {
             fail("Liquidity score below the configured minimum", "LIQUIDITY_FAILURE", 4);
@@ -1060,14 +1071,27 @@ export async function findOpportunity(
       const budget = evaluateRiskBudget(
         openTrades.map((trade) => ({ underlyingSymbol: trade.underlyingSymbol, strategy: trade.strategy, expiry: trade.expiry, maxLoss: trade.maxLoss, openedAt: trade.openedAt })),
         { underlyingSymbol, strategy, expiry: picked.expiry, maxLoss: payoff.netMaxLoss ?? payoff.maxLoss },
-        now
+        now,
+        { dailyMaxLoss: capitalRiskLimits(user?.riskLevel, user?.accountCapital)?.daily ?? null }
       );
       if (budget.length) {
         reject(strategy, `Risk budget: ${budget.join("; ")}`, "RISK_BUDGET_EXCEEDED");
         continue;
       }
+      // V2.3 VAL-05 consolidated view: combined 10% stress, margin use, overnight and settlement exposure (open positions only).
+      const intradayUser = user?.traderType === "INTRADAY_TRADER" || user?.traderType === "SCALPER";
+      const consolidated = candidateBreaches(
+        openViewPositions,
+        { underlyingSymbol, strategy, expiry: picked.expiry, maxLoss: payoff.netMaxLoss ?? payoff.maxLoss, stress: stressFromScenarios(payoff.stressScenarios), marginRequired: payoff.marginRequired ?? null, openedAt: now,
+          legs: legs.filter((leg) => leg.optionType !== "EQ" && !leg.existingPosition).map((leg) => ({ optionType: leg.optionType, strike: leg.strike, units: leg.lotSize, expiry: leg.expiry })), intraday: intradayUser },
+        { availableMargin: riskContext?.availableMargin ?? null, now }
+      );
+      if (consolidated.length) {
+        reject(strategy, `Portfolio risk: ${consolidated.join("; ")}`, "PORTFOLIO_RISK");
+        continue;
+      }
 
-      let status: "EMERGING" | "WATCH" | "READY" = scored.score >= readyCutoff ? "READY" : scored.score >= watchCutoff ? "WATCH" : "EMERGING";
+      let status: "EMERGING" | "WATCH" | "READY" = scoreStatus(scored.score, readyCutoff, watchCutoff);
       // READY requires good data, a confirmed risk check, known Greeks, a
       // live prediction and no safe-mode hold - anything unverified can be
       // watched, not acted on.
@@ -1108,6 +1132,11 @@ export async function findOpportunity(
       const breadthIssue = isIndexUnderlying ? marketService.breadthConflict(lean, breadth) : null;
       if (breadthIssue) heldBack.push(breadthIssue);
       if (structure.state.startsWith("BREAKOUT_WARNING") && lean === "NEUTRAL") heldBack.push(`Range conditions weakening - wait for breakout confirmation (${structure.detail})`);
+      // V2.3 central validation engine: every opportunity carries its strategy's trading status; under
+      // VALIDATION_GATE=ENFORCE an unvalidated strategy is held at WATCH (STRATEGY_NOT_VALIDATED).
+      const validation = optionsValidation({ strategy, verdict: await getVerdictFor(strategy, scopeOf(underlyingSymbol), horizonForTraderType(traderType)), now: now.getTime() });
+      const validationHeld = validationHold(validation);
+      if (validationHeld) heldBack.push(validationHeld);
       if (status === "READY" && heldBack.length) status = "WATCH";
 
       const invalidationLevels = invalidationLevelsFor(strategy, legs, payoff, supportResistance, prediction);
@@ -1126,6 +1155,7 @@ export async function findOpportunity(
         riskBudget: lossLimit,
         accountCapital: user?.accountCapital ?? null,
         maxRiskPerTradePercent: user?.maxRiskPerTradePercent ?? null,
+        riskLevel: user?.riskLevel ?? null,
       });
       if (sizing.maxLots === 0) {
         reject(strategy, `No safe position size: ${sizing.basis}`, "INSUFFICIENT_CAPITAL");
@@ -1141,10 +1171,13 @@ export async function findOpportunity(
         if (status === "READY") status = "WATCH";
       }
       let recommendationState = recommendationStateFor(status, heldBack, Boolean(signals?.paused.active));
-      // Same structure as the radar row: state what the radar states (e.g. "Wait confirmation" while it confirms).
+      // Same structure as the radar row: hold back to WATCH if radar is still confirming, but never overwrite a fresh
+      // local safety/risk downgrade back to READY from stale cached incumbent QUALIFIED state.
       if (fromRadarView && incumbent?.shownState && structureKeyFor(legs) === incumbent.structureKey) {
-        recommendationState = incumbent.shownState as RecommendationState;
-        status = recommendationState === "QUALIFIED" ? "READY" : status === "READY" ? "WATCH" : status;
+        if (status === "READY" && incumbent.shownState !== "QUALIFIED") {
+          recommendationState = incumbent.shownState as RecommendationState;
+          status = "WATCH";
+        }
       }
       const validUntil = new Date(now.getTime() + OPPORTUNITY_TTL_MS).toISOString();
       opportunities.push({
@@ -1177,6 +1210,7 @@ export async function findOpportunity(
         expectedEdge,
         validUntil,
         ...scored,
+        ...(validationLabel(validation) ? { validation: validationLabel(validation)! } : {}),
       });
     }
 

@@ -82,6 +82,13 @@ export async function fetchFunds(accessToken: string): Promise<FundsDto> {
   return mapFundsToDto(response);
 }
 
+export async function fetchMargin(
+  instruments: upstoxClient.UpstoxMarginInstrument[],
+  accessToken: string
+): Promise<upstoxClient.UpstoxMarginResponse> {
+  return upstoxClient.postChargeMargin(instruments, accessToken);
+}
+
 export async function authorizeMarketFeed(accessToken: string): Promise<string> {
   const response = await upstoxClient.authorizeMarketFeed(accessToken);
   return response.data.authorized_redirect_uri;

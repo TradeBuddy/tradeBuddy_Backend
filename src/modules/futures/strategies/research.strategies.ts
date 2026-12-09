@@ -14,7 +14,7 @@ import type { Condition, Features, Side, StrategyPlugin } from "./types.js";
 const fmt = (v: number | null | undefined, d = 2) => (isNum(v) ? v.toFixed(d) : "n/a");
 const sign = (side: Side) => (side === "BUY" ? 1 : -1);
 const cond = (name: string, passed: boolean | null, detail: string, required = true, allowedWhenUnavailable = false): Condition => ({ name, passed, detail, required, allowedWhenUnavailable });
-const HOLD = { INTRADAY: "Same session", SWING: "2-10 sessions", POSITIONAL: "2-6 weeks" };
+const HOLD = { INTRADAY: "Same session", SWING: "Short swing (~7 market hrs EXIT-06; max 2-10 sessions)", POSITIONAL: "2-6 weeks (T1 exit EXIT-02)" };
 const istDay = (t: number) => Math.floor((t + 19_800_000) / 86_400_000);
 
 function rvolCond(f: Features, minimum: number): Condition {

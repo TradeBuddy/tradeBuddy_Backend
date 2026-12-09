@@ -3,6 +3,7 @@ import type { ExitPlanDto } from "./strategyGates.js";
 import type { MarketStateDto } from "./marketState.service.js";
 import type { OpportunityResponseDto, ScoredOpportunityDto, StrategyLegDto, StrategyType } from "../models/strategy.model.js";
 import { strategyBias } from "./strategyCatalog.js";
+import { riskConsumption, type PositionStatus } from "./readinessPolicy.js";
 import type { PredictionReading } from "./predictionCache.js";
 import { butterflyTimeStop, istTimeOn } from "./planClock.js";
 
@@ -49,6 +50,8 @@ export type AlertRule =
   | "LEG_ILLIQUID"
   | "IV_GREEKS_SHIFT"
   | "LOSS_APPROACHING"
+  /** V2.3 MON-04: planned-risk use reached RISK_INCREASING_PCT - informational, the stop still applies. */
+  | "RISK_INCREASING"
   | "MAX_LOSS_NEAR"
   | "STOP_HIT"
   | "STRATEGY_INVALID"
@@ -1063,6 +1066,10 @@ export interface Recommendation {
   };
   /** BOOK_PARTIAL: how many of the open lots to close. */
   bookLots?: number | null;
+  /** V2.3 MON-01 position status (precedence model) for this evaluation - alongside the action, never instead of it. */
+  positionStatus?: PositionStatus;
+  /** V2.3 MON-04: net adverse loss / (planned stop loss + charges) x 100; may exceed 100; null when not entered or no plan stop. */
+  riskConsumedPct?: number | null;
   /** How to act on it: order type, which legs first, liquidity and settlement cautions. */
   execution?: string[];
   /** When it is reasonable not to follow it - or that there is no exception. */
@@ -1271,7 +1278,15 @@ const ACTION_STRENGTH: Record<RecommendationAction, number> = {
  * applies at once (it is not a market read), and so does anything stronger; a calmer read holds the previous
  * action until it has persisted for ACTION_DWELL_MS.
  */
+/** V2.3 MON-01: mandatory exit decisions stay latched until the position is closed - never downgraded by a later
+ * calmer read, nor hidden by stale prices (which cannot prove the exit condition went away). */
+export const LATCHED_ACTIONS: ReadonlySet<RecommendationAction> = new Set<RecommendationAction>(["EXIT", "INVALIDATED"]);
+
 export function settleAction(computed: RecommendationAction, previous: RecommendationAction | null | undefined, state: AlertState, now: number): { action: RecommendationAction; held: boolean } {
+  if (previous && LATCHED_ACTIONS.has(previous) && ACTION_STRENGTH[computed] < ACTION_STRENGTH[previous]) {
+    state.pendingAction = null;
+    return { action: previous, held: true };
+  }
   if (!previous || previous === computed || computed === "NO_DATA" || previous === "NO_DATA" || ACTION_STRENGTH[computed] > ACTION_STRENGTH[previous]) {
     state.pendingAction = null;
     return { action: computed, held: false };
@@ -2520,7 +2535,9 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
 
   // --- recommendation ------------------------------------------------------------
   let action: RecommendationAction;
-  if (dataStale) action = "NO_DATA";
+  // V2.3 MON-01: a time exit does not depend on price, so stale quotes cannot postpone it; every price-dependent
+  // read waits for fresh data (NO_DATA) - an exit already latched stays (settleAction).
+  if (dataStale) action = entered && pastTimeStop ? "EXIT" : "NO_DATA";
   // The plan's own exit rules first: they are what was agreed at the lock, not a model's changing opinion.
   else if (exitNow) action = "EXIT";
   else if (has("STRATEGY_INVALID", "PREDICTION_REVERSED")) action = "INVALIDATED";
@@ -2538,6 +2555,25 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
   const computedAction = action;
   const settled = settleAction(action, trade.recommendation, state, ctx.now);
   action = settled.action;
+
+  // V2.3 MON-01 / MON-04 on the live path: planned risk = the plan's stop loss + estimated round-trip charges; consumed =
+  // the NET (after-charges) adverse loss over it - may exceed 100% (a gap through the stop), never capped.
+  const rc = entered && stop < 0 ? riskConsumption({ side: "LONG", entry: 0, originalStop: 0, qty: 0, exitPrice: null, override: { plannedRisk: Math.abs(stop) + Math.max(0, charges), netPnl: net } }) : null;
+  const riskConsumedPct = rc?.consumedPct ?? null;
+  const positionStatus = livePositionStatus({
+    action, entered, dataStale, riskConsumedPct, netPnl: net, trailFloor, protectArmed: protect || trailFloor !== null, protectCrossed: protectCrossed && !deepInLoss,
+    momentumWeakening: has("PREDICTION_WEAKENED", "CONFIDENCE_DROP", "PREMIUM_LAGGING"),
+  });
+  if (action === "HOLD" && entered && positionStatus === "RISK_INCREASING") {
+    reasons.unshift(`RISK INCREASING - ${Math.round(riskConsumedPct!)}% of the ${inr(rc!.plannedRisk!)} planned risk (stop + charges) is used. The original stop-loss has not been reached and still applies; nothing here is a reason to widen it.`);
+  } else if (action === "HOLD" && entered && pnl !== null && pnl < 0 && stop < 0) {
+    reasons.unshift(
+      `HOLD - temporary adverse move within planned risk (${Math.round(riskConsumedPct ?? 0)}% of ${inr(rc?.plannedRisk ?? -stop)} planned risk used, after charges); original setup and stop-loss remain valid.`
+    );
+  }
+  if (entered && positionStatus === "RISK_INCREASING" && stepEpisode(state, "RISK_INCREASING", { trigger: true, hold: (riskConsumedPct ?? 0) >= RISK_INCREASING_PCT * 0.9, now: ctx.now, cooldownMs: 30 * MINUTE })) {
+    pushAlert("RISK_INCREASING", "WARNING", `${trade.underlyingSymbol} ${strategyLabel}: risk increasing`, `${Math.round(riskConsumedPct!)}% of the planned risk is used (net of charges). The stop-loss has not been reached.`, reasons.slice(0, 1), "Keep the original stop. Decide now what you will do if it is reached - do not move it further away.", {});
+  }
 
   const signals: string[] = [];
   if (pred) signals.push(`Prediction: ${viewLabel(pred.direction)} - ${pred.directionConfidence}/100 confidence, ${Math.round(pred.probabilityUp * 100)}% chance up (model estimate)`);
@@ -2702,6 +2738,8 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
       target2: target2 > target ? target2 : null,
     },
     bookLots: action === "BOOK_PARTIAL" && entered ? bookLots : null,
+    positionStatus,
+    riskConsumedPct,
     execution,
     exceptions,
     invalidatesIf,
@@ -2757,6 +2795,36 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
     expiryOutcome: null,
     recommendation,
   };
+}
+
+/** Planned-risk use at which an open position is flagged RISK_INCREASING (operational assumption, V2.3 MON-04). */
+export const RISK_INCREASING_PCT = 75;
+
+/**
+ * The V2.3 MON-01 status for the live locked-trade evaluation, derived from the action the monitor already chose (so the
+ * plan's exit rules keep precedence) plus the profit-protection and planned-risk reads:
+ *   EXIT / INVALIDATED -> EXIT_REQUIRED / EXIT_NOW; NO_DATA -> DATA_UNAVAILABLE; BOOK_FULL -> TARGET_HIT;
+ *   PROTECT_PROFIT after the protected floor was crossed -> PROFIT_EXIT; a floor armed but not crossed -> PROFIT_PROTECTION_ACTIVE;
+ *   BOOK_PARTIAL -> PARTIAL_EXIT; otherwise risk used >= RISK_INCREASING_PCT -> RISK_INCREASING; weakening reads ->
+ *   MOMENTUM_WEAKENING; a loss inside the plan -> NORMAL_FLUCTUATION; else HOLD. Not entered -> POSITION_OPEN is not used
+ *   (an untraded idea has no position): it reports HOLD / DATA_UNAVAILABLE / EXIT_NOW only. Pure.
+ */
+export function livePositionStatus(i: {
+  action: RecommendationAction; entered: boolean; dataStale: boolean; riskConsumedPct: number | null; netPnl: number | null;
+  trailFloor: number | null; protectArmed: boolean; protectCrossed: boolean; momentumWeakening: boolean;
+}): PositionStatus {
+  if (i.action === "EXIT") return "EXIT_REQUIRED";
+  if (i.action === "INVALIDATED") return "EXIT_NOW";
+  if (i.action === "NO_DATA" || i.dataStale) return "DATA_UNAVAILABLE";
+  if (!i.entered) return "HOLD";
+  if (i.action === "BOOK_FULL") return "TARGET_HIT";
+  if (i.action === "PROTECT_PROFIT" && i.protectCrossed && (i.netPnl ?? 0) > 0) return "PROFIT_EXIT";
+  if (i.action === "BOOK_PARTIAL") return "PARTIAL_EXIT";
+  if (i.protectArmed && (i.netPnl ?? 0) > 0 && i.action !== "RISK_WARNING") return "PROFIT_PROTECTION_ACTIVE";
+  if ((i.riskConsumedPct ?? 0) >= RISK_INCREASING_PCT) return "RISK_INCREASING";
+  if (i.momentumWeakening) return "MOMENTUM_WEAKENING";
+  if ((i.netPnl ?? 0) < 0) return "NORMAL_FLUCTUATION";
+  return "HOLD";
 }
 
 /** Realized P&L for closing `lots` at the given exit prices (INR, before charges). */

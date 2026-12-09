@@ -13,7 +13,7 @@
  *     model option prices over Oct 2024 - Dec 2026, by period (train / validation / out-of-sample), walk-forward.
  *  4. Replays V1 and V2 on REAL option quotes for the days the app captured them.
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 // autoSignals first: it and autoPilot import each other, and autoSignals reads autoPilot's constants at load.
 import { roundTripCharges } from "../src/services/autoSignals.service.js";
@@ -31,7 +31,8 @@ const SYMS = ["NIFTY", "SENSEX"] as const;
 type Sym = (typeof SYMS)[number];
 const STEP: Record<Sym, number> = { NIFTY: 50, SENSEX: 100 };
 const IV_RATIO: Record<Sym, number> = { NIFTY: 1.06, SENSEX: 1.16 };
-const SPREAD = 0.0025, SLIP = 0.003, RATE = 0.065;
+// MV2_SLIP: per-side slippage override for the cost scenarios (research assumption, default 0.3%).
+const SPREAD = 0.0025, SLIP = Number(process.env.MV2_SLIP ?? 0.003), RATE = 0.065;
 const PERIODS = { train: ["2024-10-01", "2025-09-30"], validation: ["2025-10-01", "2026-03-31"], oos: ["2026-04-01", "2026-12-08"] } as const;
 type Period = keyof typeof PERIODS;
 const periodOf = (d: string): Period => (d <= PERIODS.train[1] ? "train" : d <= PERIODS.validation[1] ? "validation" : "oos");
@@ -432,6 +433,171 @@ const offSorted = [...sanity.trades].sort((a, b) => (a.date + a.entryTime + a.sy
 const sameSorted = offSorted.length === v1Sorted.length && offSorted.every((t, i) => t.date === v1Sorted[i].date && t.sym === v1Sorted[i].sym && t.side === v1Sorted[i].side && Math.abs(t.net - v1Sorted[i].net) < 1);
 results.sanity = { v1Trades: v1.length, allOffTrades: sanity.trades.length, identical: same || sameSorted, v1Net: Math.round(v1.reduce((s, t) => s + t.net, 0)), allOffNet: Math.round(sanity.trades.reduce((s, t) => s + t.net, 0)) };
 console.log("sanity", results.sanity);
+
+// ---- V2.3 AP-06: AP-20 slippage non-monotonicity study (AP_SLIP_STUDY=1). Two FROZEN AP-20 compositions (the one
+// selected at <= 0.3% slippage and the one selected at 0.5-1%) so cost is the only thing that changes.
+//   Test A (fixed trades): this run's trades re-costed at every slippage level - identical entries/exits/quantities.
+//   Test B (full replay):  this run itself at MV2_SLIP - costs may change entries, stops, sizing and later trades.
+// Writes storage/v23/ap06-slip-study-slip<SLIP>.json; never overwrites the AP experiment files.
+if (process.env.AP_SLIP_STUDY === "1") {
+  const base = momentumV2Config().exits;
+  const baseRisk = momentumV2Config().risk;
+  const frozen: Record<string, { rules: Partial<MomentumV2Rules>; exits?: Partial<MomentumV2Config["exits"]>; risk?: Partial<MomentumV2Config["risk"]> }> = {
+    "AP-20-A (AP-12 + AP-16@50% + AP-17@15m + AP-18@std)": { rules: { breakout: true, premiumStop: true, momentumFailureExit: true, capitalRiskStop: true, lossLimits: true }, exits: { premiumStop: 0.5, momentumFailureBars: 3 } },
+    "AP-20-B (AP-12 + AP-17@15m + AP-18@std)": { rules: { breakout: true, momentumFailureExit: true, capitalRiskStop: true, lossLimits: true }, exits: { momentumFailureBars: 3 } },
+  };
+  const levels = [0, 0.0025, 0.005, 0.01, 0.02];
+  const out: Record<string, unknown> = { generatedAt: new Date().toISOString(), slippagePerSide: SLIP, spread: SPREAD, sessions: days.length, levels };
+  for (const [name, f] of Object.entries(frozen)) {
+    const cfg = momentumV2Config({ mode: "PAPER", rules: { ...NO_RULES, ...f.rules }, label: name.replace(/[^a-z0-9]+/gi, "-"), exits: { ...base, ...(f.exits ?? {}) }, risk: { ...baseRisk, ...(f.risk ?? {}) } });
+    const run = runV2(name, cfg);
+    const trades = run.trades;
+    const key = (t: Trade) => `${t.date}|${t.sym}|${t.entryTime}|${t.side}|${t.strike}`;
+    // Test A: re-cost the SAME trades. entry = mid x (1 + SPREAD/2)(1 + s); exit = mid x (1 - SPREAD/2)(1 - s).
+    const testA = levels.map((s) => {
+      let gross = 0, charges = 0, exec = 0;
+      for (const t of trades) {
+        const entryMid = t.entry / ((1 + SPREAD / 2) * (1 + SLIP)), exitMid = t.exit / ((1 - SPREAD / 2) * (1 - SLIP));
+        const e = entryMid * (1 + SPREAD / 2) * (1 + s), x = exitMid * (1 - SPREAD / 2) * (1 - s);
+        gross += (x - e) * t.qty; charges += roundTripCharges(e, x, t.qty);
+        exec += (e - entryMid * (1 + SPREAD / 2)) * t.qty + (exitMid * (1 - SPREAD / 2) - x) * t.qty;
+      }
+      return { slippage: s, trades: trades.length, grossPnl: Math.round(gross), charges: Math.round(charges), executionCost: Math.round(exec), netPnl: Math.round(gross - charges), changedTrades: 0 };
+    });
+    out[name] = { configHash: configHash(cfg), testA, testB: { slippage: SLIP, ...stats(trades), tradeKeys: trades.map(key) } };
+  }
+  mkdirSync(path.join("storage", "v23"), { recursive: true });
+  const file = path.join("storage", "v23", `ap06-slip-study-slip${SLIP}.json`);
+  writeFileSync(file, JSON.stringify(out, null, 1));
+  console.log("AP-06 slip study ->", file);
+  process.exit(0);
+}
+
+// ---- Rulebook V2 / V2.2: AP-00..AP-11 and AP-12..AP-20 (AP_EXPERIMENTS=1)
+if (process.env.AP_EXPERIMENTS === "1") {
+  const base = momentumV2Config().exits;
+  const baseRisk = momentumV2Config().risk;
+  const betterAP = (x: Stats, b: Stats) => (x.net >= b.net && x.maxDrawdown <= 1.1 * b.maxDrawdown) || (x.net >= 0.9 * b.net && x.maxDrawdown <= 0.8 * b.maxDrawdown);
+  const exp = (rules: Partial<MomentumV2Rules>, label: string, exits?: Partial<MomentumV2Config["exits"]>, risk?: Partial<MomentumV2Config["risk"]>) =>
+    momentumV2Config({ mode: "PAPER", rules: { ...NO_RULES, ...rules }, label, ...(exits ? { exits: { ...base, ...exits } } : {}), ...(risk ? { risk: { ...baseRisk, ...risk } } : {}) });
+  type Cand = { id: string; desc: string; rules: Partial<MomentumV2Rules>; exits?: Partial<MomentumV2Config["exits"]>; risk?: Partial<MomentumV2Config["risk"]> };
+  const families: Record<string, Cand[]> = {
+    "AP-01": [{ id: "AP-01", desc: "one trade per day", rules: { oneTradePerDay: true } }],
+    "AP-02": [0.15, 0.2, 0.25, 0.3].map((x) => ({ id: `AP-02@${x * 100}%`, desc: `premium stop ${x * 100}%`, rules: { premiumStop: true }, exits: { premiumStop: x } })),
+    "AP-03": [0.4, 0.5, 0.6, 0.65, 0.75].map((x) => ({ id: `AP-03@${x * 100}%`, desc: `profit retention ${x * 100}% (arm +10%)`, rules: { trailing: true }, exits: { trailMode: "PROFIT_RETENTION" as const, retention: x, retentionArm: 0.1 } })),
+    "AP-04": [{ id: "AP-04", desc: "market-regime filter", rules: { regime: true } }],
+    "AP-05": [1, 2, 3, 6].map((n) => ({ id: `AP-05@${n * 5}m`, desc: `early failure exit after ${n * 5} min against`, rules: { momentumFailureExit: true }, exits: { momentumFailureBars: n } })),
+    "AP-06": [{ id: "AP-06", desc: "contract selection filters", rules: { contractFilters: true } }],
+    "AP-07": [{ id: "AP-07", desc: "breakout confirmation + extension (chase) limit", rules: { breakout: true } }],
+    "AP-08": [{ id: "AP-08", desc: "capital-risk stop + loss limits", rules: { capitalRiskStop: true, lossLimits: true } }],
+  };
+  const extra: Cand[] = [
+    { id: "AP-03L", desc: "V2 tiered premium give-back trailing (reference)", rules: { trailing: true } },
+    { id: "AP-05S", desc: "stale-trade time stop", rules: { staleTimeStop: true } },
+    { id: "AP-09", desc: "all mandatory risk rules", rules: Object.fromEntries(MANDATORY_RULES.map((r) => [r, true])) },
+    { id: "AP-10", desc: "existing complete V2", rules: { ...ALL_RULES_ON } },
+  ];
+  const ap: Record<string, { desc: string; run: V2Run; cand?: Cand; cfg: MomentumV2Config }> = {};
+  for (const c of [...Object.values(families).flat(), ...extra]) {
+    const cfg = exp(c.rules, c.id.replace(/[^a-z0-9]+/gi, "-"), c.exits, c.risk);
+    ap[c.id] = { desc: c.desc, run: runV2(c.id, cfg), cand: c, cfg };
+    process.stdout.write(".");
+  }
+  console.log();
+  const inP = (p: Period) => (t: Trade) => t.period === p;
+  const before = (d: string) => (t: Trade) => t.date < d;
+  const rep: Record<string, Cand> = {};
+  for (const [fam, cands] of Object.entries(families)) rep[fam] = [...cands].sort((x, y) => stats(ap[y.id].run.trades.filter(inP("train"))).net - stats(ap[x.id].run.trades.filter(inP("train"))).net)[0];
+  const combine = (cs: Cand[], label: string) => {
+    const rules = Object.assign({}, ...cs.map((c) => c.rules)) as Partial<MomentumV2Rules>;
+    const exits = Object.assign({}, ...cs.map((c) => c.exits ?? {})) as Partial<MomentumV2Config["exits"]>;
+    const risk = Object.assign({}, ...cs.map((c) => c.risk ?? {})) as Partial<MomentumV2Config["risk"]>;
+    const cfg = exp(rules, label.replace(/[^a-z0-9]+/gi, "-"), Object.keys(exits).length ? exits : undefined, Object.keys(risk).length ? risk : undefined);
+    return { run: runV2(label, cfg), cfg };
+  };
+  const pick = (pred: (t: Trade) => boolean) => Object.keys(families).filter((fam) => betterAP(stats(ap[rep[fam].id].run.trades.filter(pred)), stats(v1.filter(pred))));
+  const selTrain = pick(inP("train")), selVal = pick(inP("validation"));
+  const selected = selTrain.filter((f) => selVal.includes(f));
+  const c11 = combine(selected.map((f) => rep[f]), "AP-11");
+  ap["AP-11"] = { desc: `best validated combination: ${selected.map((f) => rep[f].id).join(" + ") || "none (no component passed)"}`, run: c11.run, cfg: c11.cfg };
+
+  // V2.2 controlled experiments AP-12..AP-20 around AP-07 breakout confirmation baseline
+  const boFamilies: Record<string, Cand[]> = {
+    "AP-13": [{ id: "AP-13", desc: "Breakout + max 1 trade/day", rules: { breakout: true, oneTradePerDay: true }, risk: { maxTradesPerDay: 1 } }],
+    "AP-14": [
+      { id: "AP-14@max2", desc: "Breakout + controlled re-entry (max 2/day)", rules: { breakout: true, oneTradePerDay: true }, risk: { maxTradesPerDay: 2 } },
+      { id: "AP-14@noLoss", desc: "Breakout + no re-entry after loss (max 2/day)", rules: { breakout: true, oneTradePerDay: true }, risk: { maxTradesPerDay: 2, reentryPolicy: "NO_REENTRY_AFTER_LOSS" } },
+    ],
+    "AP-15": [0.4, 0.5, 0.6, 0.65, 0.75].map((x) => ({ id: `AP-15@${x * 100}%`, desc: `Breakout + profit retention ${x * 100}%`, rules: { breakout: true, trailing: true, breakEven: true }, exits: { trailMode: "PROFIT_RETENTION" as const, retention: x, retentionArm: 0.1 } })),
+    "AP-16": [0.15, 0.2, 0.25, 0.3, 0.4, 0.5].map((x) => ({ id: `AP-16@${x * 100}%`, desc: `Breakout + ${x * 100}% premium stop`, rules: { breakout: true, premiumStop: true }, exits: { premiumStop: x } })),
+    "AP-17": [1, 2, 3, 6].map((n) => ({ id: `AP-17@${n * 5}m`, desc: `Breakout + early failure exit ${n * 5}m`, rules: { breakout: true, momentumFailureExit: true }, exits: { momentumFailureBars: n } })),
+    "AP-18": [
+      { id: "AP-18@mod", desc: "Breakout + capital risk (0.5% trade / 1.0% daily on ₹5L)", rules: { breakout: true, capitalRiskStop: true, lossLimits: true }, risk: { riskPerTradePct: 0.005, capitalRiskStopPct: 0.005, dailyLossPct: 0.01 } },
+      { id: "AP-18@std", desc: "Breakout + capital risk (1.5% trade / 1.5% daily on ₹5L)", rules: { breakout: true, capitalRiskStop: true, lossLimits: true } },
+    ],
+    "AP-19": [{ id: "AP-19", desc: "Breakout + market-regime filter", rules: { breakout: true, regime: true } }],
+  };
+  const cfg12 = exp({ breakout: true }, "AP-12");
+  ap["AP-12"] = { desc: "Breakout confirmation baseline", run: runV2("AP-12", cfg12), cand: { id: "AP-12", desc: "Breakout confirmation baseline", rules: { breakout: true } }, cfg: cfg12 };
+  const ap12Trades = ap["AP-12"].run.trades;
+  for (const c of Object.values(boFamilies).flat()) {
+    const cfg = exp(c.rules, c.id.replace(/[^a-z0-9]+/gi, "-"), c.exits, c.risk);
+    ap[c.id] = { desc: c.desc, run: runV2(c.id, cfg), cand: c, cfg };
+    process.stdout.write("+");
+  }
+  console.log();
+  const boRep: Record<string, Cand> = {};
+  for (const [fam, cands] of Object.entries(boFamilies)) boRep[fam] = [...cands].sort((x, y) => stats(ap[y.id].run.trades.filter(inP("train"))).net - stats(ap[x.id].run.trades.filter(inP("train"))).net)[0];
+  const pickBo = (pred: (t: Trade) => boolean) => Object.keys(boFamilies).filter((fam) => betterAP(stats(ap[boRep[fam].id].run.trades.filter(pred)), stats(ap12Trades.filter(pred))));
+  const selBoTrain = pickBo(inP("train")), selBoVal = pickBo(inP("validation"));
+  const selectedBo = selBoTrain.filter((f) => selBoVal.includes(f));
+  const c20 = combine([{ id: "AP-12", desc: "Breakout baseline", rules: { breakout: true } }, ...selectedBo.map((f) => boRep[f])], "AP-20");
+  ap["AP-20"] = { desc: `Breakout + supported: ${selectedBo.map((f) => boRep[f].id).join(" + ") || "none (baseline only)"}`, run: c20.run, cfg: c20.cfg };
+
+  const wfFolds = [["2025-07-01", "2025-09-30"], ["2025-10-01", "2025-12-31"], ["2026-01-01", "2026-03-31"], ["2026-04-01", "2026-06-30"], ["2026-07-01", "2026-09-30"], ["2026-10-01", "2026-12-08"]];
+  const comboRuns = new Map<string, V2Run>();
+  const wfAP = wfFolds.map(([a, b]) => {
+    const fams = pick(before(a));
+    const key = fams.map((f) => rep[f].id).join("+") || "none";
+    if (!comboRuns.has(key)) comboRuns.set(key, key === "none" ? ({ trades: v1 } as unknown as V2Run) : combine(fams.map((f) => rep[f]), `WF-${key}`).run);
+    const inFold = (t: Trade) => t.date >= a && t.date <= b;
+    return { fold: `${a}..${b}`, components: key, ap11: stats(comboRuns.get(key)!.trades.filter(inFold)), ap00: stats(v1.filter(inFold)) };
+  });
+  const wfBoRuns = new Map<string, V2Run>();
+  const wfBo = wfFolds.map(([a, b]) => {
+    const fams = pickBo(before(a));
+    const key = fams.map((f) => boRep[f].id).join("+") || "AP-12";
+    if (!wfBoRuns.has(key)) wfBoRuns.set(key, key === "AP-12" ? ap["AP-12"].run : combine([{ id: "AP-12", desc: "Breakout", rules: { breakout: true } }, ...fams.map((f) => boRep[f])], `WFBO-${key}`).run);
+    const inFold = (t: Trade) => t.date >= a && t.date <= b;
+    return { fold: `${a}..${b}`, components: key, ap20: stats(wfBoRuns.get(key)!.trades.filter(inFold)), ap12: stats(ap12Trades.filter(inFold)) };
+  });
+
+  const row = (ts: Trade[]) => ({ all: stats(ts), train: stats(ts.filter(inP("train"))), validation: stats(ts.filter(inP("validation"))), oos: stats(ts.filter(inP("oos"))), exits: byKey(ts, (t) => t.rule), novDec2026: { nov: stats(ts.filter((t) => t.date.startsWith("2026-11"))), dec: stats(ts.filter((t) => t.date.startsWith("2026-12"))) } });
+  const table: Record<string, unknown> = { "AP-00": { desc: "V1 baseline", ...row(v1) } };
+  for (const [id, x] of Object.entries(ap)) table[id] = { desc: x.desc, ...row(x.run.trades), researchTrades: x.run.research.length, rejected: x.run.rejections.length, suspendedAtEnd: x.run.book.suspended };
+  const realAp = realReplay({ "AP-12": ap["AP-12"].cfg, "AP-13": ap["AP-13"].cfg, "AP-19": ap["AP-19"].cfg, "AP-20": ap["AP-20"].cfg });
+  const oos11 = stats(ap["AP-11"].run.trades.filter(inP("oos"))), oos00 = stats(v1.filter(inP("oos")));
+  const oos20 = stats(ap["AP-20"].run.trades.filter(inP("oos"))), oos12 = stats(ap12Trades.filter(inP("oos")));
+  const wfPositive = wfAP.filter((f) => f.ap11.net > 0).length;
+  const wfBoPositive = wfBo.filter((f) => f.ap20.net > 0).length;
+  const verdict = oos11.net > oos00.net && (oos11.profitFactor ?? 0) >= 1.2 && wfPositive >= 4 ? "PASSED (research)" : "FAILED";
+  const boVerdict = oos20.net > oos12.net && (oos20.profitFactor ?? 0) >= 1.2 && wfBoPositive >= 4 ? "PASSED (research)" : "FAILED";
+  const out = {
+    generatedAt: new Date().toISOString(), slippagePerSide: SLIP, spread: SPREAD, sessions: days.length, sanity: results.sanity,
+    representatives: Object.fromEntries(Object.entries(rep).map(([f, c]) => [f, c.id])),
+    boRepresentatives: Object.fromEntries(Object.entries(boRep).map(([f, c]) => [f, c.id])),
+    selection: { train: selTrain, validation: selVal, selected },
+    boSelection: { train: selBoTrain, validation: selBoVal, selected: selectedBo },
+    table,
+    realQuotesReplay: { days: realAp.days, byVariant: realAp.byVariant },
+    walkForward: { folds: wfAP, positive: wfPositive, v22Folds: wfBo, v22Positive: wfBoPositive },
+    verdict: { rule: "OOS net > baseline, OOS PF >= 1.2, >= 4/6 positive folds", oosAP11: oos11, oosAP00: oos00, wfPositive, verdict, oosAP20: oos20, oosAP12: oos12, wfBoPositive, boVerdict },
+  };
+  const file = path.join(DIR, `ap-experiments-slip${SLIP}.json`);
+  writeFileSync(file, JSON.stringify(out, null, 1));
+  console.log("AP11", out.verdict.verdict, "sel", selected, "| AP20", out.verdict.boVerdict, "selBo", selectedBo, "->", file, "in", Math.round((Date.now() - t0) / 1000), "s");
+  process.exit(0);
+}
 
 const OPTIONAL: Array<keyof MomentumV2Rules> = ["regime", "mtf", "breakout", "contractFilters", "trailing", "breakEven", "momentumFailureExit", "staleTimeStop"];
 const SAFETY = Object.fromEntries(MANDATORY_RULES.map((r) => [r, true])) as Partial<MomentumV2Rules>;

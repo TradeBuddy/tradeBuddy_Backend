@@ -1,4 +1,6 @@
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+import { profitRetentionGainFloor } from "./profitProtection.js";
+import { readyQuotesCheck, QUOTE_FRESHNESS_MS } from "./readinessPolicy.js";
 import { trackJob } from "../utils/stallWatch.js";
 import type { User } from "@prisma/client";
 import { env } from "../config/env.js";
@@ -13,7 +15,7 @@ import * as watchlistService from "./watchlist.service.js";
 import * as radarService from "./radar.service.js";
 import { getSafeModePolicy } from "./safeMode.service.js";
 import { lockOpportunity, exitTrade } from "./trackedTrade.service.js";
-import { getProvenStrategies, horizonForTraderType, scopeOf, type ProvenStrategies } from "./strategyEvidence.service.js";
+import { getProvenStrategies, getVerdictFor, horizonForTraderType, scopeOf, type ProvenStrategies } from "./strategyEvidence.service.js";
 import { STRATEGY_CATALOG, STRATEGY_LABELS, strategyBias } from "./strategyCatalog.js";
 import { liveBarStore } from "./intradayBars.service.js";
 import { mergeLiveBars } from "./timeframeSignal.service.js";
@@ -27,6 +29,10 @@ import { getFeatureWeight } from "./featureWeights.service.js";
 import { indicatorRead, type IndicatorReadDto } from "./indicatorRead.js";
 import { hasAutoPilotTierException } from "./traderProfile.js";
 import { getLatestPrediction } from "./predictionCache.js";
+import { accountTrips, decideEntry, loadPassBreakers, strategyKeyOf, type PassBreakers } from "./strategySuspension.service.js";
+import { SHADOW_STATES, type BreakerTrip } from "./circuitBreaker.js";
+import { experimentValidation, optionsValidation, validationGateMode, validationHold } from "./validationGate.js";
+import { breakoutEpisodeStart, duplicateSignalBlock, opportunityIdentity } from "./opportunityIdentity.js";
 
 /**
  * Paper auto-pilot (spec §4/§7, PAPER mode). When the global kill switch
@@ -647,13 +653,25 @@ export function middayMomentumSignal(input: { dayOpen: number | null | undefined
 }
 
 /**
+ * The midday-momentum gain lock. LEGACY (production default, unchanged): armed at +20%, exits on a 25% fall of the
+ * WHOLE premium from its best - Rulebook V2 audit (2026-12-09) found this fires below the entry (best +20% -> exit at
+ * -10%). PROFIT_RETENTION (research, AP-03): keeps `retention` of the best net gain (services/profitProtection).
+ * Switching production to PROFIT_RETENTION needs the experiment's evidence and the owner's approval.
+ */
+export type MomentumGainLock = { mode: "LEGACY" } | { mode: "PROFIT_RETENTION"; retention: number; armAtGain?: number; costGain?: number };
+export const LEGACY_GAIN_LOCK: MomentumGainLock = Object.freeze({ mode: "LEGACY" });
+
+/**
  * Why an open midday-momentum experiment closes now (its own rule only), or null. `gain` / `peakGain`: gross P&L now
  * and at its best, as a share of the premium paid. Pure.
  */
-export function middayMomentumExit(entry: Pick<GapFadeEntry, "optionType" | "stop">, underlying: number | null | undefined, minutes: number, gain: number | null = null, peakGain: number | null = null): string | null {
+export function middayMomentumExit(entry: Pick<GapFadeEntry, "optionType" | "stop">, underlying: number | null | undefined, minutes: number, gain: number | null = null, peakGain: number | null = null, lock: MomentumGainLock = LEGACY_GAIN_LOCK): string | null {
   if (minutes >= GAP_FADE_EXIT_AT) return "Auto-pilot: midday-momentum experiment - time exit 15:15";
   if (gain !== null && gain >= MOMENTUM_BOOK_GAIN) return `Auto-pilot: midday-momentum experiment - book profit, the option is up ${Math.round(gain * 100)}%`;
-  if (gain !== null && peakGain !== null && peakGain >= MOMENTUM_LOCK_ARM && 1 + gain <= (1 - MOMENTUM_LOCK_GIVEBACK) * (1 + peakGain)) {
+  if (lock.mode === "PROFIT_RETENTION" && gain !== null && peakGain !== null) {
+    const floor = profitRetentionGainFloor(peakGain, lock.retention, lock.costGain ?? 0, lock.armAtGain ?? MOMENTUM_LOCK_ARM);
+    if (floor !== null && gain <= floor) return `Auto-pilot: midday-momentum experiment - protect profit, kept ${Math.round(lock.retention * 100)}% of the best net gain (best +${Math.round(peakGain * 100)}% -> ${gain >= 0 ? "+" : ""}${Math.round(gain * 100)}%)`;
+  } else if (gain !== null && peakGain !== null && peakGain >= MOMENTUM_LOCK_ARM && 1 + gain <= (1 - MOMENTUM_LOCK_GIVEBACK) * (1 + peakGain)) {
     return `Auto-pilot: midday-momentum experiment - lock the gain, the option fell ${Math.round(MOMENTUM_LOCK_GIVEBACK * 100)}% from its best (+${Math.round(peakGain * 100)}% -> ${gain >= 0 ? "+" : ""}${Math.round(gain * 100)}%)`;
   }
   if (!underlying) return null;
@@ -1134,6 +1152,9 @@ interface PassContext {
   marketTrend: Trend | null;
   trends: Map<string, Trend | null>;
   indicatorScores: Map<string, number | null>;
+  /** V2.3 AP-07 breaker inputs shared by every account this pass; null = not loaded (OFF) or failed (fail closed). */
+  breakers?: PassBreakers | null;
+  breakersFailed?: boolean;
 }
 
 /** The bid/ask spread crossed to enter (and exit) the lots still open, from the legs as stored at lock. */
@@ -1191,6 +1212,46 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
   const openNet = managedOpen.reduce((sum, trade) => sum + (trade.netPnl ?? 0), 0);
   const buyingPaused = dayRealized + openNet <= -dailyLossLimit(user.accountCapital);
 
+  // V2.3 AP-07: circuit breakers block NEW entries only (open positions keep their stops, targets and exits). Trips are
+  // computed on the first entry this pass needs them; unreadable inputs fail closed under ENFORCE.
+  let trips: BreakerTrip[] | null = null;
+  let breakerInputsFailed = ctx.breakersFailed === true;
+  const breakerBlock = async (source: string, symbol: string): Promise<string | null> => {
+    if (env.autoPilot.circuitBreakers === "OFF") return null;
+    if (!breakerInputsFailed && ctx.breakers && trips === null) {
+      try {
+        trips = await accountTrips(user, openNet, ctx.breakers, now);
+      } catch (err) {
+        breakerInputsFailed = true;
+        logger.warn({ err, userId: user.id }, "Circuit breaker inputs unavailable for this account");
+      }
+    }
+    if (breakerInputsFailed || !ctx.breakers || trips === null) return env.autoPilot.circuitBreakers === "ENFORCE" ? "CIRCUIT_BREAKER_UNAVAILABLE: breaker inputs could not be read - no new entries" : null;
+    const decision = await decideEntry(trips, ctx.breakers, { accountKey: user.id, source, symbol: symbol.toUpperCase() }, now);
+    return decision.allowed ? null : `CIRCUIT_BREAKER (${decision.state}): ${decision.reasons.join("; ")}`;
+  };
+  // V2.3 central validation engine on auto-pilot entries: radar buys by their options verdict, paper experiments by their
+  // own evidence. VALIDATION_GATE=ENFORCE blocks any entry whose strategy is not VALIDATED + APPROVED; LABEL only logs.
+  const validationBlock = async (source: string, symbol: string, kind: "STRATEGY" | "EXPERIMENT"): Promise<string | null> => {
+    if (validationGateMode() !== "ENFORCE") return null;
+    const v = kind === "STRATEGY"
+      ? optionsValidation({ strategy: source, verdict: await getVerdictFor(source, scopeOf(symbol), horizonForTraderType(user.traderType)), now })
+      : experimentValidation({ source, lifecycleState: ctx.breakers?.lifecycles.get(strategyKeyOf(source))?.state ?? null, now });
+    return validationHold(v);
+  };
+  // V2.3 AP-01/08: an entry a SUSPENDED (or under-recovery) strategy would have taken is logged once as a hidden
+  // SHADOW_PAPER row and followed with the strategy's own exits at live prices - fresh evidence without user P&L.
+  // Loaded lazily: shadowTrack -> autoSignals imports this module.
+  const shadowIfSuspended = async (source: "GAP_FADE" | "MIDDAY_MOMENTUM" | "INDICATOR", symbol: string, optionType: "CE" | "PE", indexStop: number | null, identity: string | null): Promise<void> => {
+    const state = ctx.breakers?.lifecycles.get(strategyKeyOf(source))?.state;
+    if (!env.autoPilot.shadowTrack || !state || !SHADOW_STATES.has(state)) return;
+    const key = keyForUnderlyingSymbol(symbol);
+    const spot = key ? getCurrentTick(key)?.ltp ?? null : null;
+    const { recordShadowEntry } = await import("./shadowTrack.service.js");
+    const outcome = await recordShadowEntry({ source, symbol, optionType, spot, indexStop, identity, now });
+    if (outcome === "RECORDED") logger.info({ source, symbol, optionType, state }, "Shadow entry recorded for a suspended strategy");
+  };
+
   // Proven for this user's holding period (trader type), per scope - a 5-day edge says nothing about a same-day scalp.
   const horizonDays = horizonForTraderType(user.traderType);
   const allowedStrategies = env.autoPilot.requireProvenEdge ? await getProvenStrategies(horizonDays) : null;
@@ -1213,7 +1274,11 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
     recentQualified.set(user.id, seen);
   }
   for (const opp of personal?.topOpportunities ?? []) {
-    if (isBuyableState(opp.recommendationState, opp.status) && hasHoldEdge(opp.holdingOutlook)) {
+    const quotesFreshForExec =
+      !opp.legs?.length ||
+      !opp.legs.some((l) => Boolean(l.quoteTimestamp)) ||
+      readyQuotesCheck(opp.legs, now, { maxAgeMs: QUOTE_FRESHNESS_MS.autoExecution, syncMs: QUOTE_FRESHNESS_MS.multiLegSync }).ok;
+    if (isBuyableState(opp.recommendationState, opp.status) && hasHoldEdge(opp.holdingOutlook) && quotesFreshForExec) {
       seen.set(`${opp.underlyingSymbol.toUpperCase()}|${opp.strategy}`, { symbol: opp.underlyingSymbol, strategy: opp.strategy, maxLoss: opp.maxLoss, maxProfit: opp.maxProfit, prediction: opp.prediction ? { direction: opp.prediction.direction, probabilityUp: opp.prediction.probabilityUp } : null, targetPnl: opp.exitPlan?.targetPnl ?? null, roundTripCost: opp.legs?.length ? roundTripCost(opp.legs, estimateTransactionCost(opp.legs, opp.legs[0]?.lotSize ?? 1)) : null, liquidity: legLiquidity(opp.legs), at: now });
     }
   }
@@ -1283,6 +1348,16 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
   }
   const heldSymbols = new Set(open.map((trade) => trade.underlyingSymbol.toUpperCase()));
   for (const buy of plan.buys) {
+    const notValidated = await validationBlock(buy.strategy, buy.symbol, "STRATEGY");
+    if (notValidated) {
+      logger.info({ userId: user.id, symbol: buy.symbol, strategy: buy.strategy, notValidated }, "Auto-pilot buy blocked by the validation gate");
+      continue;
+    }
+    const breaker = await breakerBlock(buy.strategy, buy.symbol);
+    if (breaker) {
+      logger.info({ userId: user.id, symbol: buy.symbol, strategy: buy.strategy, breaker }, "Auto-pilot buy blocked by a circuit breaker");
+      continue;
+    }
     try {
       const trade = await lockOpportunity(user.id, { symbol: buy.symbol, strategy: buy.strategy, kind: "STRATEGY", entered: true }, { autoPilot: ownScan });
       managed.add(trade.id);
@@ -1313,6 +1388,17 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
       if (!signal) continue;
       const reason = `${symbol} opened ${signal.gapPercent > 0 ? "+" : ""}${signal.gapPercent}% vs yesterday - fading the gap with an ATM ${signal.optionType === "PE" ? "put" : "call"}; stop if the index passes ${signal.stop}, else out at 15:15.`;
       blocked[blockKey] = reentryBlockedUntil(null, now); // one try per index per day, filled or not
+      const gapBreakerValidation = await validationBlock("GAP_FADE", symbol, "EXPERIMENT");
+      if (gapBreakerValidation) {
+        logger.info({ userId: user.id, symbol, notValidated: gapBreakerValidation }, "Auto-pilot experiment entry blocked by the validation gate");
+        continue;
+      }
+      const gapBreaker = await breakerBlock("GAP_FADE", symbol);
+      if (gapBreaker) {
+        logger.info({ userId: user.id, symbol, breaker: gapBreaker }, "Gap-fade entry blocked by a circuit breaker");
+        await shadowIfSuspended("GAP_FADE", symbol, signal.optionType, signal.stop, null);
+        continue;
+      }
       try {
         const trade = await lockOpportunity(user.id, { symbol, kind: "LEG", strategy: signal.optionType === "PE" ? "LONG_PUT" : "LONG_CALL", entered: true }, { experiment: { name: "GAP_FADE", optionType: signal.optionType, reason } });
         managed.add(trade.id);
@@ -1349,9 +1435,34 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
         logger.info({ userId: user.id, symbol, signal, guard }, "Midday-momentum entry blocked by a guard");
         continue;
       }
+      // V2.3 AP-02: a later checkpoint on the SAME breakout episode is not a new opportunity (duplicate-signal guard).
+      const episodeStart = tick?.dayOpen && tick?.ltp ? breakoutEpisodeStart([...closes, tick.ltp], tick.dayOpen, signal.optionType === "PE" ? "DOWN" : "UP", MOMENTUM_MIN_MOVE) : null;
+      const identity = episodeStart === null ? null : opportunityIdentity({ strategy: "MIDDAY_MOMENTUM", strategyVersion: "v1", symbol, direction: signal.optionType, session: istDateKey(new Date(now)), episodeStartBar: episodeStart });
+      if (env.autoPilot.duplicateSignalGuard && identity) {
+        const duplicate = duplicateSignalBlock(identity, Object.keys(blocked).filter((k) => (blocked[k] ?? 0) > now).map((k) => ({ identity: k })));
+        if (duplicate) {
+          blocked[blockKey] = now + ((checkpoint as number) + MOMENTUM_ENTRY_DELAY + MOMENTUM_ENTRY_WINDOW - minutes) * 60_000;
+          logger.info({ userId: user.id, symbol, signal, identity }, "Midday-momentum entry blocked: duplicate signal on the same breakout");
+          continue;
+        }
+      }
+      const momentumBreakerValidation = await validationBlock("MIDDAY_MOMENTUM", symbol, "EXPERIMENT");
+      if (momentumBreakerValidation) {
+        logger.info({ userId: user.id, symbol, notValidated: momentumBreakerValidation }, "Auto-pilot experiment entry blocked by the validation gate");
+        continue;
+      }
+      const momentumBreaker = await breakerBlock("MIDDAY_MOMENTUM", symbol);
+      if (momentumBreaker) {
+        blocked[blockKey] = now + ((checkpoint as number) + MOMENTUM_ENTRY_DELAY + MOMENTUM_ENTRY_WINDOW - minutes) * 60_000;
+        logger.info({ userId: user.id, symbol, breaker: momentumBreaker }, "Midday-momentum entry blocked by a circuit breaker");
+        await shadowIfSuspended("MIDDAY_MOMENTUM", symbol, signal.optionType, signal.stop, identity);
+        continue;
+      }
       const reason = `${symbol} is ${signal.gapPercent > 0 ? "+" : ""}${signal.gapPercent}% from its open, still moving that way and on that side of its average - riding it with an ATM ${signal.optionType === "PE" ? "put" : "call"}; book at +${MOMENTUM_BOOK_GAIN * 100}%, stop if the index passes ${signal.stop}, else out at 15:15.`;
       // One try per checkpoint, filled or not: blocked until this checkpoint's entry window ends.
       blocked[blockKey] = now + ((checkpoint as number) + MOMENTUM_ENTRY_DELAY + MOMENTUM_ENTRY_WINDOW - minutes) * 60_000;
+      // The identity is recorded before the attempt (filled or not) and held until the next IST midnight.
+      if (identity) blocked[identity] = reentryBlockedUntil(null, now);
       try {
         const trade = await lockOpportunity(user.id, { symbol, kind: "LEG", strategy: signal.optionType === "PE" ? "LONG_PUT" : "LONG_CALL", entered: true }, { experiment: { name: "MIDDAY_MOMENTUM", optionType: signal.optionType, reason } });
         managed.add(trade.id);
@@ -1383,6 +1494,18 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
         continue;
       }
       const reason =`${symbol} 5-minute indicators ${optionType === "CE" ? "bullish" : "bearish"} (score ${read.score.toFixed(2)}: ${read.detail}) - ATM ${optionType === "CE" ? "call" : "put"}; book +${INDICATOR_BOOK_GAIN * 100}%, stop -${INDICATOR_STOP_LOSS * 100}%, out by 15:15.`;
+      const indicatorBreakerValidation = await validationBlock("INDICATOR", symbol, "EXPERIMENT");
+      if (indicatorBreakerValidation) {
+        logger.info({ userId: user.id, symbol, notValidated: indicatorBreakerValidation }, "Auto-pilot experiment entry blocked by the validation gate");
+        continue;
+      }
+      const indicatorBreaker = await breakerBlock("INDICATOR", symbol);
+      if (indicatorBreaker) {
+        blocked[`${symbol}|INDICATOR`] = now + INDICATOR_COOLDOWN_MS;
+        logger.info({ userId: user.id, symbol, breaker: indicatorBreaker }, "Indicator entry blocked by a circuit breaker");
+        await shadowIfSuspended("INDICATOR", symbol, optionType, null, null);
+        continue;
+      }
       blocked[`${symbol}|INDICATOR`] = now + INDICATOR_COOLDOWN_MS; // a failed entry waits too
       try {
         const trade = await lockOpportunity(user.id, { symbol, kind: "LEG", strategy: optionType === "PE" ? "LONG_PUT" : "LONG_CALL", entered: true }, { experiment: { name: "INDICATOR", optionType, reason } });
@@ -1490,6 +1613,13 @@ async function runAutoPilotPassUntracked(now = Date.now()): Promise<{ bought: nu
     const canBuy = getSafeModePolicy(now).allowReady;
     const users = await userRepository.findAutoPilotUsers();
     const ctx: PassContext = { holders: await accountsPerSymbol(users), marketTrend: liveTrend("NIFTY", now), trends: new Map(), indicatorScores: new Map(), momentumCloses: new Map(), indicatorReads: new Map() };
+    if (env.autoPilot.circuitBreakers !== "OFF") {
+      ctx.breakers = await loadPassBreakers(now).catch((err) => {
+        logger.error({ err }, "Circuit breaker inputs failed to load - new auto-pilot entries are blocked this pass");
+        ctx.breakersFailed = true;
+        return null;
+      });
+    }
     let bought = 0;
     let closed = 0;
     for (const user of users) {

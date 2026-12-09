@@ -129,15 +129,19 @@ export async function getFullQuote(
   instrumentKeys: string[],
   accessToken: string
 ): Promise<UpstoxFullQuoteResponse> {
+  if (instrumentKeys.length === 0) return { status: "success", data: {} };
   try {
-    const response = await http.get<UpstoxFullQuoteResponse>("/market-quote/quotes", {
-      params: { instrument_key: instrumentKeys.join(",") },
-      headers: authHeaders(accessToken),
-    });
-
-    return response.data;
+    const merged: Record<string, UpstoxFullQuoteResponse["data"][string]> = {};
+    for (let i = 0; i < instrumentKeys.length; i += 500) {
+      const response = await http.get<UpstoxFullQuoteResponse>("/market-quote/quotes", {
+        params: { instrument_key: instrumentKeys.slice(i, i + 500).join(",") },
+        headers: authHeaders(accessToken),
+      });
+      Object.assign(merged, response.data?.data ?? {});
+    }
+    return { status: "success", data: merged };
   } catch (error) {
-    logger.error({ error, instrumentKeys }, "Upstox quote fetch failed");
+    logger.error({ error, instrumentKeysCount: instrumentKeys.length }, "Upstox quote fetch failed");
     throw new ExternalServiceError("Failed to fetch market quotes from Upstox");
   }
 }
@@ -251,6 +255,42 @@ export async function getIntradayCandles(
   } catch (error) {
     logger.error({ error, instrumentKey, unit, interval }, "Upstox intraday candle fetch failed");
     throw new ExternalServiceError("Failed to fetch intraday candles from Upstox");
+  }
+}
+
+export interface UpstoxMarginInstrument {
+  instrument_key: string;
+  quantity: number;
+  transaction_type: "BUY" | "SELL";
+  product: "D" | "I";
+  price?: number;
+}
+
+export interface UpstoxMarginResponse {
+  status: string;
+  data?: {
+    required_margin?: number;
+    final_margin?: number;
+    charges?: { total?: number };
+    margins?: Array<{ equity_margin?: number; span_margin?: number; exposure_margin?: number; total_margin?: number }>;
+  };
+}
+
+/** Fetches actual broker margin requirements from Upstox `/charges/margin`. */
+export async function postChargeMargin(
+  instruments: UpstoxMarginInstrument[],
+  accessToken: string
+): Promise<UpstoxMarginResponse> {
+  try {
+    const response = await http.post<UpstoxMarginResponse>(
+      "/charges/margin",
+      { instruments },
+      { headers: authHeaders(accessToken) }
+    );
+    return response.data;
+  } catch (error) {
+    logger.error({ error, count: instruments.length }, "Upstox margin calculation failed");
+    throw new ExternalServiceError("Failed to calculate margin from Upstox");
   }
 }
 

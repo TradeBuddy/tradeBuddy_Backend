@@ -1,3 +1,4 @@
+import { statusCutoffs } from "./optionsScoreMode.js";
 import { trackJob } from "../utils/stallWatch.js";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { OpportunityStatus } from "@prisma/client";
@@ -39,6 +40,7 @@ import { perTradeLossLimit } from "./strategyGates.js";
 import { needsOwnScan, splitForUser } from "./radarPersonalize.js";
 import type { PredictionDto } from "../models/prediction.model.js";
 import { confirmRadarReady, type ReadyWindow } from "./radarReadiness.js";
+import { readyQuotesCheck } from "./readinessPolicy.js";
 import { applyTimeframeSignals, timeframeFitsAt } from "./timeframeSignal.service.js";
 import { applyHoldingOutlook, rankForShortHold, splitByHoldEdge, splitByHolding } from "./holdingOutlook.js";
 import { structureKeyFor, type Incumbents } from "./opportunityRanking.js";
@@ -721,8 +723,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
     strategyConfigService.getActiveConfig().catch(() => null),
   ]);
   // Safe mode CAUTION raises the READY bar.
-  const readyCutoff = (config?.minConfidenceReady ?? 80) + getSafeModePolicy().readyScoreBoost;
-  const watchCutoff = config?.minConfidenceWatch ?? 65;
+  const { ready: readyCutoff, watch: watchCutoff } = statusCutoffs(config, getSafeModePolicy().readyScoreBoost);
 
   const allOpportunities: RankedOpportunityDto[] = [];
   const now = Date.now();
@@ -848,9 +849,12 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
         // invalidation (a level break) resets it. Version/snapshot/decay tracking still uses `baseline` above.
         const signalBase = levelBreak !== null ? undefined : prevState;
 
+        // V2.2 s11/s12: executable quotes must be fresh (their own bid/ask time) and, for a multi-leg structure,
+        // synchronised. A failed quote check removes READY on this scan - no hysteresis or grace can carry it.
+        const quotes = readyQuotesCheck(opp.legs, now, { maxAgeMs: env.market.readyQuoteMaxAgeMs, syncMs: env.market.readyMultiLegSyncMs });
         const readyAllowed =
-          readyDataQualityOk && safeModePolicy.allowReady && opp.riskCheck?.status !== "UNAVAILABLE" && Boolean(opp.netGreeks ?? opp.payoff.netGreeks) && !opp.heldBack?.length;
-        const lifecycleBase = signalBase?.readyWindow ? "READY" : (signalBase?.status === "DECAYING" || signalBase?.status === "PAUSED" ? "WATCH" : signalBase?.status);
+          readyDataQualityOk && quotes.ok && safeModePolicy.allowReady && opp.riskCheck?.status !== "UNAVAILABLE" && Boolean(opp.netGreeks ?? opp.payoff.netGreeks) && !opp.heldBack?.length;
+        const lifecycleBase = signalBase?.status === "DECAYING" || signalBase?.status === "PAUSED" ? "WATCH" : signalBase?.status;
         let status = nextLifecycleStatus(opp.score, lifecycleBase, readyAllowed, readyCutoff, watchCutoff);
 
         // Version reference for decay: fixed when the version is created.
@@ -865,7 +869,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
         const scoreOnly = readyAllowed && (status === "WATCH" || status === "WEAKENING");
         // Only this symbol's data quality failed (everything else that READY needs still holds): a feed hiccup of a
         // few seconds - give it the data grace instead of throwing away the confirmation.
-        const dataOnly = !readyDataQualityOk && safeModePolicy.allowReady && opp.riskCheck?.status !== "UNAVAILABLE" && Boolean(opp.netGreeks ?? opp.payoff.netGreeks) && !opp.heldBack?.length;
+        const dataOnly = (!readyDataQualityOk || !quotes.ok) && safeModePolicy.allowReady && opp.riskCheck?.status !== "UNAVAILABLE" && Boolean(opp.netGreeks ?? opp.payoff.netGreeks) && !opp.heldBack?.length;
         const readiness = confirmRadarReady(status === "READY", now, signalBase?.readyWindow, { reset: status !== "READY" && !scoreOnly && !dataOnly, dataGlitch: dataOnly });
         const confirmingReady = status === "READY" && !readiness.confirmed;
         if (confirmingReady) status = "WATCH";
@@ -1053,7 +1057,19 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
     if (!isExpired && blip) {
       const since = missingSince.get(oppKey) ?? now;
       missingSince.set(oppKey, since);
-      if (now - since < MISSING_SCAN_GRACE_MS) continue;
+      if (now - since < MISSING_SCAN_GRACE_MS) {
+        // V2.2 s12: the grace only defers the INVALIDATED alert. A setup the engine did not return has failed this
+        // scan's checks, so its READY/QUALIFIED status and confirmation are dropped immediately.
+        if (prevState.readyWindow || prevState.status === "READY" || prevState.shownState === "QUALIFIED") {
+          stateMap.set(oppKey, {
+            ...prevState,
+            readyWindow: null,
+            status: prevState.status === "READY" ? "WATCH" : prevState.status,
+            shownState: prevState.shownState === "QUALIFIED" ? "WATCH" : prevState.shownState,
+          });
+        }
+        continue;
+      }
     }
     missingSince.delete(oppKey);
     const newState: OpportunityLifecycleStatus = isExpired ? "EXPIRED" : "INVALIDATED";
@@ -1351,7 +1367,9 @@ export async function personalizeSummary(summary: RadarSummaryDto, userId: strin
     return { ...out, topOpportunities: listed, bestAdvice: selectBestAdvice(assignClusters(listed)) };
   } catch (err) {
     logger.debug({ err, userId }, "Could not apply buy-surface rules");
-    return out;
+    // Fail closed on validation/research gating: never leak un-gated READY when user lookup/evidence fails.
+    const listed = applyBuySurfaceRules(out.topOpportunities, null);
+    return { ...out, topOpportunities: listed, bestAdvice: selectBestAdvice(assignClusters(listed)) };
   }
 }
 
@@ -1367,13 +1385,19 @@ async function personalizeSummaryCore(summary: RadarSummaryDto, userId: string, 
     }
     // Broker margin / positions only filter the list when account limits are enforced (env.risk.enforceAccountLimits).
     const risk = env.risk.enforceAccountLimits ? await portfolioRiskService.getRiskContext(userId).catch(() => null) : null;
-    const openTrades = isSchemaCurrent() ? await trackedTradeRepository.findOpenByUser(userId).catch(() => []) : [];
+    const hasTodayFn = Object.prototype.hasOwnProperty.call(trackedTradeRepository, "findTodayEnteredByUser");
+    const openTrades = isSchemaCurrent()
+      ? (hasTodayFn
+          ? await trackedTradeRepository.findTodayEnteredByUser(userId).catch(() => [])
+          : await trackedTradeRepository.findOpenByUser(userId).catch(() => []))
+      : [];
     const { kept, blocked } = splitForUser(summary.topOpportunities.map((opp) => ({ ...opp })), {
       preferredStrategies: env.risk.applyPreferredStrategies ? user.preferredStrategies ?? [] : [],
       traderType: user.traderType ?? null,
       openTrades: openTrades.map((trade) => ({ underlyingSymbol: trade.underlyingSymbol, strategy: trade.strategy, expiry: trade.expiry, maxLoss: trade.maxLoss, openedAt: trade.openedAt })),
       risk,
       lossLimit: perTradeLossLimit(user.riskLevel),
+      riskLevel: user.riskLevel ?? null,
       accountCapital: user.accountCapital ?? null,
       maxRiskPerTradePercent: user.maxRiskPerTradePercent ?? null,
     });

@@ -20,6 +20,7 @@ import { vixChange5d as vixChange5dOf, type CalendarEvent } from "../calculation
 import { optionsContextFor, vixContext } from "./futuresOptionsContext.service.js";
 import { PROFILE_TIMEFRAMES, type Profile } from "../strategies/types.js";
 import { getMarketData } from "./futuresMarketData.service.js";
+import { selectContractForHorizon, selectPreferredFuturesContract } from "./futuresContracts.service.js";
 import { evidenceLookup, loadReplayVerdicts } from "./futuresEvidence.service.js";
 import { flatten, sessionAllows, summarizeSignals } from "./futuresSignal.service.js";
 import { dataStatusOf, sessionStatus } from "./futuresSession.service.js";
@@ -268,7 +269,7 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
   try {
     const cfg = await config();
     const signalCfg = (await getActive<SignalsConfig>(SIGNALS_CONFIG_KEY)).payload;
-    const market = await getMarketData({ contractMonths: ["CURRENT"] }, now);
+    const market = await getMarketData({ contractMonths: ["CURRENT", "NEXT"] }, now);
     // One session + feed snapshot for the whole cycle (spec §31: a consistent snapshot per scan).
     const session = sessionStatus(now);
     const feedFailing = !!market.status.lastError || !!market.status.pausedUntil;
@@ -276,8 +277,11 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
     let skipped = 0;
     let failed = 0;
     const sectors = new Map<string, { sector: string; medianChangePercent: number; direction: string; breadth: number }>();
-    const quotes: Array<{ underlying: string; segment: "INDEX" | "STOCK"; quote: FuturesQuoteDto }> = market.underlyings
-      .map((u) => ({ underlying: u.underlying, segment: u.segment, quote: u.contracts[0] }))
+    const quotes: Array<{ underlying: string; segment: "INDEX" | "STOCK"; contracts: FuturesQuoteDto[]; quote: FuturesQuoteDto }> = market.underlyings
+      .map((u) => {
+        const primary = u.contracts.find((c) => c.contractMonth === "CURRENT") ?? u.contracts[0];
+        return { underlying: u.underlying, segment: u.segment, contracts: u.contracts, quote: primary };
+      })
       .filter((x) => x.quote && x.quote.spotInstrumentKey);
     const ids = new Map((await repo.findIdsByKeys(quotes.map((q) => q.quote.spotInstrumentKey!))).map((r) => [r.instrumentKey, r.id]));
     const next = new Map<string, FuturesPrediction>();
@@ -288,8 +292,8 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
     const vix = await vixContext(now).catch(() => null);
     const { calendar, vixChange5d: vix5 } = await contextFilterInputs(now);
     const regime = await regimeRead(quotes, ids, cfg, now).catch(() => null);
-    for (const { underlying, segment, quote } of quotes) {
-      const spotId = ids.get(quote.spotInstrumentKey!);
+    for (const { underlying, segment, contracts: underlyingContracts, quote: defaultQuote } of quotes) {
+      const spotId = ids.get(defaultQuote.spotInstrumentKey!);
       if (!spotId) { skipped++; continue; }
       try {
       const hasVolume = segment === "STOCK";
@@ -298,12 +302,31 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
       const sectorRead = await getSectorRead(underlying, now).catch(() => null);
       const sector = sectorRead ? { name: sectorRead.sector, direction: sectorRead.direction, medianChangePercent: sectorRead.medianChangePercent, breadth: sectorRead.breadth } : null;
       if (sectorRead) sectors.set(sectorRead.sector, { sector: sectorRead.sector, medianChangePercent: sectorRead.medianChangePercent, direction: sectorRead.direction, breadth: sectorRead.breadth });
-      // Outside the session, analyse on the last valid quote (previous session) instead of calling it stale - the
-      // session gate below keeps it non-actionable. While the session is open, an old quote stays STALE and blocks.
-      const analysisQuote = session.tradable ? quote : { ...quote, fresh: quote.ltp > 0 };
       const rolloverPct = market.underlyings.find((u) => u.underlying === underlying)?.rolloverPct ?? null;
       const daily = await timeframeBars(spotId, "day", hasVolume, now);
       for (const profile of cfg.profiles as Profile[]) {
+        // V2.3 FUT-01/02: the contract must outlive this style's holding period; none suitable -> analyse the
+        // liquid default for information only, and the engine marks it AVOID (EXPIRY_UNSUITABLE) - never forced.
+        const horizon = selectContractForHorizon(
+          underlyingContracts,
+          profile,
+          { maxSpreadPercent: cfg.maxSpreadPercent, allowExpiryDayEntry: cfg.risk.allowExpiryDayEntry },
+          tradingDaysToExpiry,
+          now
+        );
+        const quote = horizon.contract ?? selectPreferredFuturesContract(
+          underlyingContracts,
+          profile,
+          { maxSpreadPercent: cfg.maxSpreadPercent, allowExpiryDayEntry: cfg.risk.allowExpiryDayEntry },
+          tradingDaysToExpiry,
+          now
+        ) ?? defaultQuote;
+        const contractSuitability = horizon.contract
+          ? { ok: true, detail: `${quote.contractMonth} ${quote.expiry}: ${tradingDaysToExpiry(quote.expiry, now)} sessions to expiry >= ${horizon.verdicts.find((v) => v.contract === quote)?.requiredSessions ?? 0} required` }
+          : { ok: false, detail: horizon.reason ?? "No suitable futures contract is available for this trading horizon" };
+        // Outside the session, analyse on the last valid quote (previous session) instead of calling it stale - the
+        // session gate below keeps it non-actionable. While the session is open, an old quote stays STALE and blocks.
+        const analysisQuote = session.tradable ? quote : { ...quote, fresh: quote.ltp > 0 };
         const tfs = PROFILE_TIMEFRAMES[profile];
         const bars = {
           entry: await timeframeBars(spotId, tfs.entry, hasVolume, now),
@@ -314,7 +337,7 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
         const features = buildFeatures({ underlying, segment, profile, bars, quote: analysisQuote, event, sector });
         if (!features) { skipped++; continue; }
         const evidence = await evidenceLookup(profile, cfg.evidenceGate, now);
-        const prediction = evaluateFutures(features, cfg, { now, tradingDaysToExpiry: tradingDaysToExpiry(quote.expiry, now), evidence, marketTrend, vix, regime, gap: gapProfile(daily), calendar, vixChange5d: vix5, options: segment === "INDEX" ? await optionsContextFor(underlying, now).catch(() => null) : null });
+        const prediction = evaluateFutures(features, cfg, { now, tradingDaysToExpiry: tradingDaysToExpiry(quote.expiry, now), contractSuitability, evidence, marketTrend, vix, regime, gap: gapProfile(daily), calendar, vixChange5d: vix5, options: segment === "INDEX" ? await optionsContextFor(underlying, now).catch(() => null) : null });
         // Read-only: the prediction engine's latest read for this underlying (kept fresh by the options Radar's scans).
         const read = getLatestPrediction(underlying, ENGINE_PREDICTION_MAX_AGE_MS, now);
         prediction.marketView.enginePrediction = read

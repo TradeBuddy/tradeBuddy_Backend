@@ -10,5 +10,6 @@ router.get("/positions", portfolioController.getPositions);
 router.get("/holdings", portfolioController.getHoldings);
 router.get("/orders", portfolioController.getOrders);
 router.get("/funds", portfolioController.getFunds);
+router.get("/risk", portfolioController.getRisk);
 
 export default router;

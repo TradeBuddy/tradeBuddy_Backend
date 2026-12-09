@@ -1,4 +1,4 @@
-import { classifyOI } from "../calculations/oiBuildup.js";
+import { classifyOI, thresholdsForStep } from "../calculations/oiBuildup.js";
 import { OIClassification } from "../types/futures.types.js";
 import type { Profile } from "../strategies/types.js";
 
@@ -175,7 +175,7 @@ export function adviseExit(p: ExitPositionInput, now: number): ExitAdvice {
       add("RADAR_AGAINST", "WARNING", `The radar now reads ${p.radar.direction} / ${p.radar.status} against this position. Information only: exiting on such flips did worse than the style exit in testing.`);
   }
   if (p.oiWindow) {
-    const c = classifyOI(p.oiWindow.priceChangePct, p.oiWindow.oiChangePct);
+    const c = classifyOI(p.oiWindow.priceChangePct, p.oiWindow.oiChangePct, thresholdsForStep(15));
     const against = p.side === "LONG" ? [OIClassification.SHORT_BUILDUP, OIClassification.LONG_UNWINDING] : [OIClassification.LONG_BUILDUP, OIClassification.SHORT_COVERING];
     if (against.includes(c)) add("OI_AGAINST", "WARNING", `Last 15 minutes: ${c.replace(/_/g, " ").toLowerCase()} (price ${p.oiWindow.priceChangePct.toFixed(2)}%, OI ${p.oiWindow.oiChangePct.toFixed(2)}%) - against the position. Untested signal (INV-01); keep the stop tight.`);
   }

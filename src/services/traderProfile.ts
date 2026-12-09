@@ -1,6 +1,6 @@
 import type { RiskLevel, TraderType } from "@prisma/client";
 import type { StrategyType } from "../models/strategy.model.js";
-import { STRATEGY_CATALOG } from "./strategyCatalog.js";
+import { STRATEGY_CATALOG, maxLossLabel, poorlyBounded } from "./strategyCatalog.js";
 import type { CandleInterval } from "../constants/candleIntervals.js";
 import type { SignalStrategyId } from "./candleSignals.js";
 
@@ -308,8 +308,8 @@ export function traderStrategyBlockReason(traderType: TraderType | null | undefi
   if (!traderType) return null;
   const rule = TRADER_RULES[traderType];
   const profile = STRATEGY_CATALOG[strategy];
-  if (profile.unlimitedRisk && !rule.allowUnlimitedRisk) {
-    return `${profile.label} has unlimited risk - not offered to a ${rule.label}`;
+  if (poorlyBounded(profile) && !rule.allowUnlimitedRisk) {
+    return `${profile.label} has ${maxLossLabel(profile)} - not offered to a ${rule.label}`;
   }
   if (profile.needsBackMonth && !rule.allowMultiExpiry) {
     return `${profile.label} earns from time decay across two expiries over days - not a ${rule.label} trade`;

@@ -1,4 +1,4 @@
-import { experimentValidation, validationGateMode, validationHold, validationLabel } from "./validationGate.js";
+import { experimentValidation, usageAllowed, validationGateMode, validationHold, validationLabel } from "./validationGate.js";
 import { loadLifecycles, strategyKeyOf } from "./strategySuspension.service.js";
 import { prisma } from "../config/database.js";
 import { env } from "../config/env.js";
@@ -296,6 +296,14 @@ export function predictionColumns(symbol: string, now: number) {
 }
 
 /** Record new BUY signals and follow the open ones. Safe to call any time; does nothing useful outside market hours. */
+/**
+ * V2.4: a BUY / SELL message is an actionable recommendation. Under VALIDATION_GATE=ENFORCE only a strategy with an
+ * actionable (VALIDATED + APPROVED) status may send one; the signal is still recorded and followed as research evidence.
+ */
+export function signalAlertsAllowed(experiment: string, now: number): boolean {
+  return usageAllowed(experimentValidation({ source: experiment, lifecycleState: null, now }), "ACTIONABLE");
+}
+
 export async function runRadarSignalPass(now = Date.now()): Promise<{ recorded: number; closed: number }> {
   const tradeDate = istDateKey(new Date(now));
   const minutes = istMinutes(now);
@@ -317,7 +325,7 @@ export async function runRadarSignalPass(now = Date.now()): Promise<{ recorded: 
         netPnl: signalNet(row.entryPremium, exitPrice, row.lotSize), peakPremium: step.peakPremium, lastPremium: r2(exitPrice), lastPremiumAt: new Date(quote?.at ?? now) } });
       closed += 1;
       // A SELL message only for signals that got a BUY message (shown, not WEAK) and only on the day.
-      if (!stale && !done.hidden && done.verdict !== "WEAK") { const alert = sellAlert(done); alerts.push(alert); lossById.set(alert.id, signalLossAtStop(done)); }
+      if (!stale && !done.hidden && done.verdict !== "WEAK" && signalAlertsAllowed(done.experiment, now)) { const alert = sellAlert(done); alerts.push(alert); lossById.set(alert.id, signalLossAtStop(done)); }
     } else if (quote) {
       await prisma.optionsRadarSignal.update({ where: { id: row.id }, data: { lastPremium: r2(quote.price), lastPremiumAt: new Date(quote.at), peakPremium: step.peakPremium } });
     }
@@ -335,7 +343,7 @@ export async function runRadarSignalPass(now = Date.now()): Promise<{ recorded: 
         const created = await prisma.optionsRadarSignal.create({ data: signalRowData(s, key, tradeDate, now) });
         today.push({ symbol: s.symbol, experiment: s.experiment, status: "OPEN", exitAt: null });
         recorded += 1;
-        if (created.verdict !== "WEAK") { const alert = buyAlert(created); alerts.push(alert); lossById.set(alert.id, signalLossAtStop(created)); }
+        if (created.verdict !== "WEAK" && signalAlertsAllowed(created.experiment, now)) { const alert = buyAlert(created); alerts.push(alert); lossById.set(alert.id, signalLossAtStop(created)); }
       } catch (err) {
         if (!(err instanceof Error && /Unique constraint/i.test(err.message))) logger.warn({ err, key }, "Radar signals: could not record a signal");
       }

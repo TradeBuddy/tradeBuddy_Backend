@@ -17,9 +17,30 @@ import { tradingStatus, type EvidenceSummary, type EvidenceType, type TradingSta
  */
 export type ValidationGateMode = "OFF" | "LABEL" | "ENFORCE";
 
+/**
+ * V2.4 default ENFORCE. An unreadable value fails safe to ENFORCE (never silently to a looser mode); only the exact
+ * strings LABEL / OFF loosen it.
+ */
 export function validationGateMode(): ValidationGateMode {
-  const m = env.validation.gateMode;
-  return m === "ENFORCE" || m === "OFF" ? m : "LABEL";
+  const m = String(env.validation.gateMode ?? "").trim().toUpperCase();
+  return m === "LABEL" || m === "OFF" ? m : "ENFORCE";
+}
+
+/**
+ * V2.4 usage matrix - who may act on an unvalidated strategy:
+ *   RESEARCH (internal), SHADOW_PAPER          -> always allowed (never user-facing)
+ *   EXPERIMENTAL_PAPER (auto-pilot experiments) -> allowed under ENFORCE only with VALIDATION_EXPERIMENT_PAPER=true;
+ *                                                 paper, 1 lot, labelled, never a recommendation or an alert
+ *   ACTIONABLE (READY, BUY alerts, radar buys)  -> requires an actionable status under ENFORCE
+ *   REAL_MONEY                                  -> always refused (real-money automated trading is disabled)
+ */
+export type ValidationUsage = "RESEARCH" | "SHADOW_PAPER" | "EXPERIMENTAL_PAPER" | "ACTIONABLE" | "REAL_MONEY";
+
+export function usageAllowed(v: Pick<RecommendationValidation, "actionable">, usage: ValidationUsage, mode: ValidationGateMode = validationGateMode()): boolean {
+  if (usage === "REAL_MONEY") return false;
+  if (usage === "RESEARCH" || usage === "SHADOW_PAPER") return true;
+  if (mode !== "ENFORCE" || v.actionable) return true;
+  return usage === "EXPERIMENTAL_PAPER" && env.validation.experimentPaper;
 }
 
 export interface RecommendationValidation {

@@ -251,8 +251,16 @@ export const env = {
    * acts only for users who opted in (tradeAlertPrefs.autoPilotEnabled).
    */
   validation: {
-    /** V2.3 central validation gate on live recommendations: LABEL (default) | ENFORCE | OFF - see validationGate.ts. */
-    gateMode: optionalEnv("VALIDATION_GATE", "LABEL"),
+    /**
+     * Central validation gate on live recommendations: ENFORCE (default since V2.4) | LABEL | OFF - see validationGate.ts.
+     * ENFORCE: no unvalidated strategy is actionable (READY, BUY alert, auto-pilot radar buy). Rollback: LABEL.
+     */
+    gateMode: optionalEnv("VALIDATION_GATE", "ENFORCE"),
+    /**
+     * V2.4: explicitly experimental PAPER trades (auto-pilot experiments, 1 lot, paper only, never shown as a
+     * recommendation or alerted) may still run under ENFORCE, labelled EXPERIMENTAL_PAPER. false = ENFORCE blocks them too.
+     */
+    experimentPaper: optionalEnv("VALIDATION_EXPERIMENT_PAPER", "true") === "true",
   },
   scoring: {
     /** V2.3 OPT-01: LEGACY (default) or NORMALIZED_RESEARCH (normalised options score gates READY / WATCH at research cut-offs). */

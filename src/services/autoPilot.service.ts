@@ -31,7 +31,7 @@ import { hasAutoPilotTierException } from "./traderProfile.js";
 import { getLatestPrediction } from "./predictionCache.js";
 import { accountTrips, decideEntry, loadPassBreakers, strategyKeyOf, type PassBreakers } from "./strategySuspension.service.js";
 import { SHADOW_STATES, type BreakerTrip } from "./circuitBreaker.js";
-import { experimentValidation, optionsValidation, validationGateMode, validationHold } from "./validationGate.js";
+import { experimentValidation, optionsValidation, usageAllowed, validationGateMode, validationHold } from "./validationGate.js";
 import { breakoutEpisodeStart, duplicateSignalBlock, opportunityIdentity } from "./opportunityIdentity.js";
 
 /**
@@ -1237,6 +1237,8 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
     const v = kind === "STRATEGY"
       ? optionsValidation({ strategy: source, verdict: await getVerdictFor(source, scopeOf(symbol), horizonForTraderType(user.traderType)), now })
       : experimentValidation({ source, lifecycleState: ctx.breakers?.lifecycles.get(strategyKeyOf(source))?.state ?? null, now });
+    // V2.4: a radar buy is an ACTIONABLE use; an auto-pilot experiment is EXPERIMENTAL_PAPER (paper, 1 lot, labelled).
+    if (usageAllowed(v, kind === "STRATEGY" ? "ACTIONABLE" : "EXPERIMENTAL_PAPER")) return null;
     return validationHold(v);
   };
   // V2.3 AP-01/08: an entry a SUSPENDED (or under-recovery) strategy would have taken is logged once as a hidden

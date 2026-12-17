@@ -1,4 +1,5 @@
 import { env } from "../config/env.js";
+import { validationGateMode } from "./validationGate.js";
 
 /**
  * Signal-quality rules (7 Dec 2026): show users only the signals our own research supports, and say plainly what a
@@ -231,11 +232,13 @@ export function executionSplit(input: { signalPrice: number | null; lockPrice: n
 
 /** C1: a Radar strategy with more than one option leg is research / advanced only - never a buy action. Pure. */
 export function isResearchOnlyStrategy(legs: Array<{ optionType?: string }> | undefined, cfg: SignalQualityConfig = signalQualityConfig()): boolean {
+  if (validationGateMode() === "TODAY") return false; // today's live result decides (todayGate.ts)
   return cfg.multiLegResearchOnly && (legs ?? []).filter((leg) => leg.optionType !== "EQ").length > 1;
 }
 
 /** B5: a Radar setup may be READY only with a proven EDGE verdict for its strategy (null proven set = verdicts unknown -> not proven). Pure. */
 export function edgeGateBlocks(strategy: string, proven: Set<string> | null, cfg: SignalQualityConfig = signalQualityConfig()): boolean {
+  if (validationGateMode() === "TODAY") return false; // past verdicts don't hold a setup in this mode
   return cfg.radarRequiresEdge && !(proven?.has(strategy) ?? false);
 }
 
@@ -250,8 +253,9 @@ export function futuresBuyGate(input: { side: "BUY" | "SELL" | "NEUTRAL" | strin
 } {
   const reasons: Array<{ code: FuturesGateCode; message: string }> = [];
   const minimumCapital = input.riskPerLot && input.riskPct > 0 ? Math.ceil(input.riskPerLot / (input.riskPct / 100)) : null;
-  if (cfg.futuresHideRecommendations) reasons.push({ code: "FUTURES_RECOMMENDATIONS_OFF", message: "No futures strategy has passed validation - shown for research only, not as a trade" });
-  if (cfg.futuresHideSell && input.side === "SELL") reasons.push({ code: "FUTURES_SELL_OFF", message: "Futures SELL setups lost money in every test - research only" });
+  const past = validationGateMode() !== "TODAY"; // C2 / C3 rest on past tests; the capital rule (C4) always applies
+  if (past && cfg.futuresHideRecommendations) reasons.push({ code: "FUTURES_RECOMMENDATIONS_OFF", message: "No futures strategy has passed validation - shown for research only, not as a trade" });
+  if (past && cfg.futuresHideSell && input.side === "SELL") reasons.push({ code: "FUTURES_SELL_OFF", message: "Futures SELL setups lost money in every test - research only" });
   if (cfg.futuresCapitalGate && minimumCapital !== null && (input.capital === null || input.capital < minimumCapital)) {
     reasons.push({ code: "INSUFFICIENT_CAPITAL", message: `One lot needs about Rs ${minimumCapital.toLocaleString("en-IN")} of capital at your ${input.riskPct}% risk per trade${input.capital ? ` (you have Rs ${Math.round(input.capital).toLocaleString("en-IN")})` : " - set your capital in Preferences"}` });
   }

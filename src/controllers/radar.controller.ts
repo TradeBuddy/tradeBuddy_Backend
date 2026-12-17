@@ -269,3 +269,12 @@ export async function getAutoSignals(_req: AuthenticatedRequest, res: Response, 
     next(error);
   }
 }
+
+export async function getRealMoney(_req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { realMoneyView } = await import("../services/playbookPaper.js");
+    res.json({ success: true, data: realMoneyView(), message: "Which tested setups are ready for real money" });
+  } catch (error) {
+    next(error);
+  }
+}

@@ -13,17 +13,20 @@ import { tradingStatus, type EvidenceSummary, type EvidenceType, type TradingSta
  *                     entered automatically; everything else is held at WATCH / NO TRADE with STRATEGY_NOT_VALIDATED.
  *                     Today no strategy is actionable, so ENFORCE stops every READY and every auto-pilot entry - an
  *                     owner decision, which is why it is not the default.
+ *   TODAY           - owner decision 2026-12-15: past evidence does not hold a setup; it may be READY only while it is in
+ *                     profit after charges TODAY (todayGate.ts). Evidence is still labelled. Not validation: auto-pilot
+ *                     and BUY messages stay as strict as under ENFORCE.
  *   OFF             - no labels (pre-V2.3 behaviour).
  */
-export type ValidationGateMode = "OFF" | "LABEL" | "ENFORCE";
+export type ValidationGateMode = "OFF" | "LABEL" | "TODAY" | "ENFORCE";
 
 /**
  * V2.4 default ENFORCE. An unreadable value fails safe to ENFORCE (never silently to a looser mode); only the exact
- * strings LABEL / OFF loosen it.
+ * strings LABEL / TODAY / OFF loosen it.
  */
 export function validationGateMode(): ValidationGateMode {
   const m = String(env.validation.gateMode ?? "").trim().toUpperCase();
-  return m === "LABEL" || m === "OFF" ? m : "ENFORCE";
+  return m === "LABEL" || m === "TODAY" || m === "OFF" ? m : "ENFORCE";
 }
 
 /**
@@ -39,7 +42,7 @@ export type ValidationUsage = "RESEARCH" | "SHADOW_PAPER" | "EXPERIMENTAL_PAPER"
 export function usageAllowed(v: Pick<RecommendationValidation, "actionable">, usage: ValidationUsage, mode: ValidationGateMode = validationGateMode()): boolean {
   if (usage === "REAL_MONEY") return false;
   if (usage === "RESEARCH" || usage === "SHADOW_PAPER") return true;
-  if (mode !== "ENFORCE" || v.actionable) return true;
+  if ((mode !== "ENFORCE" && mode !== "TODAY") || v.actionable) return true;
   return usage === "EXPERIMENTAL_PAPER" && env.validation.experimentPaper;
 }
 
@@ -73,10 +76,23 @@ const result = (status: { status: TradingStatus; reasons: string[]; actionable: 
  * Options strategy (StrategyVerdict per scope x horizon): walk-forward backtests on Black-Scholes premiums, i.e.
  * THEORETICAL_OPTION_PRICE evidence - EDGE can reach PRELIMINARY, never VALIDATED.
  */
-export function optionsValidation(input: { strategy: string; verdict: { verdict: string; trades: number; testedAt: Date } | null; now: number }): RecommendationValidation {
-  if (!input.verdict) return result(tradingStatus({ dimension: dim(input.strategy, "v1"), evidence: [], now: input.now }), null);
+export function optionsValidation(input: {
+  strategy: string;
+  verdict: { verdict: string; trades: number; testedAt: Date } | null;
+  now: number;
+  /** Options v2 (OPTIONS_STRATEGY_POLICY=ENFORCE): research-only reason, or null/absent. */
+  researchOnly?: string | null;
+  /** Options v2 (OPTIONS_EVIDENCE_SOURCE=REAL_CONFIRMED): real option-price backtest evidence (estimated execution). */
+  real?: { classification: string; trades: number; netPnl: number; profitFactor: number | null; evidenceTo: Date; computedAt: Date } | null;
+}): RecommendationValidation {
+  if (input.researchOnly) return result({ status: "RESEARCH_ONLY", reasons: [input.researchOnly], actionable: false }, input.real ? "ACTUAL_CONTRACT_PRICE" : null);
+  const realEvidence: EvidenceSummary[] = input.real
+    ? [{ evidenceType: "ACTUAL_CONTRACT_PRICE", trades: input.real.trades, netPnl: input.real.netPnl, profitFactor: input.real.profitFactor, outOfSample: true, passed: input.real.classification === "PRELIMINARY" || input.real.classification === "VALIDATED", asOf: input.real.evidenceTo.getTime(), computedAt: input.real.computedAt.getTime() }]
+    : [];
+  if (!input.verdict) return result(tradingStatus({ dimension: dim(input.strategy, "v1"), evidence: realEvidence, now: input.now }), realEvidence.length ? "ACTUAL_CONTRACT_PRICE" : null);
   const v = input.verdict;
   const evidence: EvidenceSummary = { evidenceType: "THEORETICAL_OPTION_PRICE", trades: v.trades, netPnl: 0, profitFactor: null, outOfSample: true, passed: v.verdict === "EDGE", asOf: v.testedAt.getTime(), computedAt: v.testedAt.getTime() };
+  if (realEvidence.length) return result(tradingStatus({ dimension: dim(input.strategy, "v1"), evidence: [evidence, ...realEvidence], now: input.now }), "ACTUAL_CONTRACT_PRICE");
   const status = tradingStatus({ dimension: dim(input.strategy, "v1"), evidence: [evidence], now: input.now });
   if (v.verdict === "NO_EDGE" && status.status !== "EVIDENCE_EXPIRED") return result({ status: "FAILED", reasons: [`walk-forward verdict NO_EDGE (${v.trades} trades, model prices)`], actionable: false }, "THEORETICAL_OPTION_PRICE");
   return result(status, "THEORETICAL_OPTION_PRICE");
@@ -105,7 +121,7 @@ export function experimentValidation(input: { source: string; lifecycleState: st
   return result(suspended ? status : { status: "RESEARCH_ONLY", reasons: ["paper experiment - model-price backtest did not pass the walk-forward gate; forward paper evidence is being collected"], actionable: false }, "THEORETICAL_OPTION_PRICE");
 }
 
-/** The hold reason this validation imposes in the current mode, or null (LABEL / OFF never hold). */
+/** The hold reason this validation imposes in the current mode, or null (LABEL / OFF never hold; TODAY holds in todayGate). */
 export function validationHold(v: RecommendationValidation, mode: ValidationGateMode = validationGateMode()): string | null {
   if (mode !== "ENFORCE" || v.actionable) return null;
   return `STRATEGY_NOT_VALIDATED: ${v.label}${v.reasons.length ? ` (${v.reasons[0]})` : ""}`;

@@ -27,6 +27,8 @@ import { dataStatusOf, sessionStatus } from "./futuresSession.service.js";
 import { recountReadiness } from "../strategies/engine.js";
 import type { ContractInfo, Eligibility, EntryTiming } from "../types/radar.types.js";
 import { futuresBuyGate } from "../../../services/signalQuality.js";
+import { futuresTodayKey, todayCheck } from "../../../services/todayGate.js";
+import { validationGateMode } from "../../../services/validationGate.js";
 import { sectorOf } from "../../../services/sector.service.js";
 import { sessionFor } from "../../../services/exchangeCalendar.js";
 import { isIndianMarketOpen, getSessionPhase } from "../../../utils/marketHours.js";
@@ -337,7 +339,14 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
         const features = buildFeatures({ underlying, segment, profile, bars, quote: analysisQuote, event, sector });
         if (!features) { skipped++; continue; }
         const evidence = await evidenceLookup(profile, cfg.evidenceGate, now);
-        const prediction = evaluateFutures(features, cfg, { now, tradingDaysToExpiry: tradingDaysToExpiry(quote.expiry, now), contractSuitability, evidence, marketTrend, vix, regime, gap: gapProfile(daily), calendar, vixChange5d: vix5, options: segment === "INDEX" ? await optionsContextFor(underlying, now).catch(() => null) : null });
+        const today = validationGateMode() === "TODAY" && session.tradable
+          ? (strategyId: string, side: "BUY" | "SELL") => todayCheck(
+              futuresTodayKey(underlying, profile, strategyId, side),
+              [{ key: quote.instrumentKey, action: side, entry: (side === "BUY" ? quote.ask : quote.bid) ?? NaN, lotSize: quote.lotSize, product: "FUTURE", exchange: quote.instrumentKey.startsWith("BSE") ? "BSE" : "NSE" }],
+              (key) => (key === quote.instrumentKey && quote.fresh ? quote : null),
+              now)
+          : null;
+        const prediction = evaluateFutures(features, cfg, { now, todayCheck: today, tradingDaysToExpiry: tradingDaysToExpiry(quote.expiry, now), contractSuitability, evidence, marketTrend, vix, regime, gap: gapProfile(daily), calendar, vixChange5d: vix5, options: segment === "INDEX" ? await optionsContextFor(underlying, now).catch(() => null) : null });
         // Read-only: the prediction engine's latest read for this underlying (kept fresh by the options Radar's scans).
         const read = getLatestPrediction(underlying, ENGINE_PREDICTION_MAX_AGE_MS, now);
         prediction.marketView.enginePrediction = read

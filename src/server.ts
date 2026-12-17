@@ -26,6 +26,7 @@ import { ensureInstrumentsFresh, onInstrumentsSynced } from "./services/instrume
 import { resetUniverseCache } from "./services/radarSelection.service.js";
 import { ensureRequiredHistory, runIncrementalSyncForTrackedCandles } from "./services/candleSync.service.js";
 import { startFuturesWorkers } from "./modules/futures/workers/futures.workers.js";
+import { startPlaybookPaper } from "./services/playbookPaper.js";
 import { startRealCloseWorker } from "./modules/optionsRealBacktest/closeBuilder.js";
 import type { MarketTick } from "./models/market.model.js";
 import { syncEconomicCalendar } from "./services/economicCalendar.service.js";
@@ -33,6 +34,8 @@ import { archiveBacklogDone, runSnapshotArchive } from "./services/snapshotArchi
 import { runLogArchive } from "./services/logArchive.service.js";
 import { runSubscriptionSweep } from "./services/subscription/subscription.service.js";
 import { runOptionHistoryDaily } from "./services/optionHistory.service.js";
+import { duringMarket, runBackfill, runDailyCapture } from "./services/marketDataStore/derivativeHistory.service.js";
+import { runStorageGuard } from "./services/marketDataStore/storageGuard.service.js";
 import { hasAnyVerdict, runNightlyStrategyValidation, startValidationInBackground } from "./services/strategyEvidence.service.js";
 import { startDailyIstJob } from "./utils/dailySchedule.js";
 import { liveOiStore } from "./services/oiState.service.js";
@@ -273,6 +276,37 @@ async function main(): Promise<void> {
     return true;
   });
 
+  // Derivative minute history (marketDataStore): after the close, the day's 1-minute candles of every live futures
+  // contract and the nearest index option expiries; in the evening, a paced resumable backfill of spot history and -
+  // with Upstox Plus - every expired contract Upstox still serves; daily, the database size guard.
+  const stopDerivativeCapture = env.derivativeHistory.enabled
+    ? startDailyIstJob("derivative-capture", env.derivativeHistory.captureAt, async () => {
+        if (isIndianMarketOpen()) return false;
+        const summary = await runDailyCapture();
+        return summary.complete || summary.notes.includes("No connected Upstox account");
+      })
+    : () => {};
+  const stopDerivativeBackfill = env.derivativeHistory.enabled
+    ? startDailyIstJob("derivative-backfill", env.derivativeHistory.backfillAt, async () => {
+        if (duringMarket(new Date())) return true;
+        const summary = await runBackfill();
+        return summary.complete || summary.notes.includes("No connected Upstox account");
+      })
+    : () => {};
+  // The same backfill from 00:05 until the 09:00 open (weekends: all day) - together with the 20:00 job, ~13 quiet hours.
+  const stopDerivativeBackfillOvernight = env.derivativeHistory.enabled
+    ? startDailyIstJob("derivative-backfill-overnight", "00:05", async () => {
+        if (duringMarket(new Date())) return true;
+        const summary = await runBackfill();
+        return summary.complete || summary.notes.includes("No connected Upstox account");
+      })
+    : () => {};
+  const stopStorageGuard = startDailyIstJob("storage-guard", env.storageGuard.dailyAt, async () => {
+    if (isIndianMarketOpen()) return false;
+    await runStorageGuard();
+    return true;
+  });
+
   // Nightly at 18:30 IST (STRATEGY_VALIDATION_DAILY_AT): walk-forward backtest of every strategy; the saved verdicts
   // decide which strategies auto-pilot may buy (only EDGE ones, while AUTO_PILOT_REQUIRE_PROVEN_EDGE is on).
   const stopStrategyValidation = startDailyIstJob("strategy-validation", env.strategyValidation.dailyAt, async () => {
@@ -374,6 +408,8 @@ async function main(): Promise<void> {
   const stopFuturesWorkers = startFuturesWorkers();
   // Additive: closing option quotes for the real-price options backtest (own table; OptionDailyQuote untouched).
   const stopRealCloseWorker = startRealCloseWorker();
+  // Follows the tested option setups on live bid / ask (paper, no orders): the record that decides "ready for real money".
+  const stopPlaybookPaper = startPlaybookPaper();
 
   // Resume the shared live feed on restart on the best central account
   // (1 → 2 → 3), and keep re-checking it once a minute for failover/recovery.
@@ -392,6 +428,10 @@ async function main(): Promise<void> {
     stopSnapshotArchive();
     stopLogArchive();
     stopOptionHistory();
+    stopDerivativeCapture();
+    stopDerivativeBackfill();
+    stopDerivativeBackfillOvernight();
+    stopStorageGuard();
     stopStrategyValidation();
     clearInterval(instrumentSyncInterval);
     stopSyncListener();
@@ -399,6 +439,7 @@ async function main(): Promise<void> {
     clearInterval(economicCalendarInterval);
     stopFuturesWorkers();
     stopRealCloseWorker();
+    stopPlaybookPaper();
     clearInterval(circuitInterval);
     clearInterval(exchangeCalendarInterval);
     clearInterval(registryInterval);

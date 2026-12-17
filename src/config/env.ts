@@ -151,6 +151,52 @@ export const env = {
     dailyAt: optionalEnv("OPTION_HISTORY_DAILY_AT", "15:45"),
   },
 
+  // Derivative minute history from Upstox into the Candle table - see marketDataStore/derivativeHistory.service.ts.
+  // Expired contracts (Upstox Plus; back to Oct 2024 as of 2026-12-10) are backfilled overnight; each trading day's live contracts
+  // are captured after the close, so the stored history keeps growing past Upstox's own window.
+  derivativeHistory: {
+    enabled: optionalEnv("DERIVATIVE_HISTORY_ENABLED", "true") === "true",
+    /** Index underlyings whose OPTIONS are stored (spot instrument keys). Futures are stored for every futures underlying. */
+    optionUnderlyings: optionalEnv("DERIVATIVE_HISTORY_OPTION_UNDERLYINGS", "NIFTY=NSE_INDEX|Nifty 50,BANKNIFTY=NSE_INDEX|Nifty Bank,FINNIFTY=NSE_INDEX|Nifty Fin Service,SENSEX=BSE_INDEX|SENSEX,MIDCPNIFTY=NSE_INDEX|NIFTY MID SELECT,BANKEX=BSE_INDEX|BANKEX")
+      .split(",").map((pair) => pair.trim()).filter(Boolean).map((pair) => {
+        const [symbol, key] = pair.split("=");
+        return { symbol: symbol.trim(), key: (key ?? "").trim() };
+      }).filter((u) => u.symbol && u.key),
+    /** Stocks (every active EQUITY instrument): daily since 2000 + 1-minute since 2022, and their expired options. */
+    stocks: optionalEnv("DERIVATIVE_HISTORY_STOCKS", "true") !== "false",
+    /** Calendar days of 1-minute history per expired STOCK option (monthly only), ending on expiry; 0 = no stock options. */
+    stockOptionDays: Number(optionalEnv("DERIVATIVE_HISTORY_STOCK_OPTION_DAYS", "7")),
+    /** Option strikes kept: within this fraction beyond the underlying's high/low over the window (0.02 = 2%). */
+    strikeBand: Number(optionalEnv("DERIVATIVE_HISTORY_STRIKE_BAND", "0.02")),
+    /** Calendar days of 1-minute history per expired option: weekly contracts / monthly contracts (ending on expiry). */
+    weeklyOptionDays: Number(optionalEnv("DERIVATIVE_HISTORY_WEEKLY_OPTION_DAYS", "7")),
+    monthlyOptionDays: Number(optionalEnv("DERIVATIVE_HISTORY_MONTHLY_OPTION_DAYS", "21")),
+    /** Calendar days of 5-minute history per expired futures contract (its whole ~3-month life). */
+    futureDays: Number(optionalEnv("DERIVATIVE_HISTORY_FUTURE_DAYS", "95")),
+    /** Live capture: how many of the nearest option expiries per index are stored each day. */
+    liveOptionExpiries: Number(optionalEnv("DERIVATIVE_HISTORY_LIVE_OPTION_EXPIRIES", "2")),
+    /** Upstox requests per nightly backfill run (their limit is 2,000 per 30 minutes; the paced client stays under it). */
+    maxRequestsPerRun: Number(optionalEnv("DERIVATIVE_HISTORY_MAX_REQUESTS_PER_RUN", "1500")),
+    /** Pause between Upstox requests (ms) - ~66/min keeps under 2,000 per 30 minutes. */
+    pauseMs: Number(optionalEnv("DERIVATIVE_HISTORY_PAUSE_MS", "950")),
+    /** Daily live capture (after the close) and nightly expired backfill, IST HH:MM. */
+    captureAt: optionalEnv("DERIVATIVE_HISTORY_CAPTURE_AT", "15:50"),
+    /** After the 18:30 strategy validation; runs (paced, resumable) until done or midnight, then continues the next evening. */
+    backfillAt: optionalEnv("DERIVATIVE_HISTORY_BACKFILL_AT", "20:00"),
+  },
+
+  // Database size guard - see marketDataStore/storageGuard.service.ts. Above maxSizeGb (space really used), the oldest
+  // intraday option / futures / stock candles move to gzipped monthly files (storage/candle-archive) until under
+  // targetSizeGb. Also checked every few hundred requests during a backfill, which stops when the disk gets low.
+  storageGuard: {
+    maxSizeGb: Number(optionalEnv("DB_MAX_SIZE_GB", "60")),
+    targetSizeGb: Number(optionalEnv("DB_TARGET_SIZE_GB", "50")),
+    /** Warn when the disk holding the project has less than this free. */
+    minFreeDiskGb: Number(optionalEnv("MIN_FREE_DISK_GB", "15")),
+    archiveDir: optionalEnv("CANDLE_ARCHIVE_DIR", "storage/candle-archive"),
+    dailyAt: optionalEnv("STORAGE_GUARD_DAILY_AT", "17:00"),
+  },
+
   // Locked-trade monitoring (trackedTrade.service.ts). One shared pass over
   // every active lock reads the in-memory tick cache - no per-user polling.
   /** External alert channels. The Telegram bot's token enables the Telegram channel for every user who sets a chat id. */
@@ -252,8 +298,9 @@ export const env = {
    */
   validation: {
     /**
-     * Central validation gate on live recommendations: ENFORCE (default since V2.4) | LABEL | OFF - see validationGate.ts.
+     * Central validation gate on live recommendations: ENFORCE (default since V2.4) | TODAY | LABEL | OFF - see validationGate.ts.
      * ENFORCE: no unvalidated strategy is actionable (READY, BUY alert, auto-pilot radar buy). Rollback: LABEL.
+     * TODAY: past evidence does not hold a setup; READY only while it is in profit after charges today (todayGate.ts).
      */
     gateMode: optionalEnv("VALIDATION_GATE", "ENFORCE"),
     /**
@@ -265,6 +312,18 @@ export const env = {
   scoring: {
     /** V2.3 OPT-01: LEGACY (default) or NORMALIZED_RESEARCH (normalised options score gates READY / WATCH at research cut-offs). */
     optionsScoreMode: optionalEnv("OPTIONS_SCORE_MODE", "LEGACY"),
+  },
+  /**
+   * Options engine v2 switches (2026-12-14, optionsEvidencePolicy.ts). All OFF by default: production behaviour is unchanged
+   * until an administrator sets them. Rollback = unset / the default value.
+   */
+  optionsV2: {
+    /** MODELLED (default): EDGE = Black-Scholes walk-forward verdict. REAL_CONFIRMED: EDGE also needs real option-price evidence (OptionRealEvidence) - can only remove strategies, never add. */
+    evidenceSource: optionalEnv("OPTIONS_EVIDENCE_SOURCE", "MODELLED"),
+    /** OFF (default) | ENFORCE: strategies that lost on real option prices are research-only - not offered, not proven, not auto-traded. */
+    strategyPolicy: optionalEnv("OPTIONS_STRATEGY_POLICY", "OFF"),
+    /** OFF (default) | ON: options setups that fit the trade type (strategyPlaybook.ts) are also tried, listed first and labelled. Never skips a live check. */
+    playbook: optionalEnv("OPTIONS_PLAYBOOK", "OFF").trim().toUpperCase(),
   },
   autoPilot: {
     enabled: optionalEnv("AUTO_PILOT_ENABLED", "false") === "true",

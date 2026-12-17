@@ -514,11 +514,20 @@ async function buildView(now: number) {
   const lifecycles = await loadLifecycles().catch(() => new Map<string, { state: string }>());
   const validationOf = (experiment: string) => experimentValidation({ source: experiment, lifecycleState: lifecycles.get(strategyKeyOf(experiment))?.state ?? null, now });
   const enforce = validationGateMode() === "ENFORCE";
+  // VALIDATION_GATE=TODAY: a followed signal may still be bought only while it is in profit after charges today, and
+  // never when its strategy is suspended by the circuit breaker.
+  const todayMode = validationGateMode() === "TODAY";
+  const todayHold = (row: { entryPremium: number; lastPremium: number | null; lotSize: number } | undefined, suspended: boolean): string | null => {
+    if (!todayMode) return null;
+    if (suspended) return "Suspended by the circuit breaker";
+    const net = row && row.lastPremium !== null ? signalNet(row.entryPremium, row.lastPremium, row.lotSize) : null;
+    return net !== null && net > 0 ? null : "TODAY_NOT_IN_PROFIT: not in profit after charges today yet";
+  };
   const todaySignals = todayRows.map((row) => {
     const price = row.status === "OPEN" ? row.lastPremium : row.exitPremium;
     const buyUntil = buyUntilFor(row);
     const validation = validationOf(row.experiment);
-    const canStillBuy = row.status === "OPEN" && now < buyUntil.getTime() && (price === null || price <= row.entryPremium * (1 + MAX_CHASE)) && !(enforce && validationHold(validation));
+    const canStillBuy = row.status === "OPEN" && now < buyUntil.getTime() && (price === null || price <= row.entryPremium * (1 + MAX_CHASE)) && !(enforce && validationHold(validation)) && !todayHold(row, validation.tradingStatus === "SUSPENDED");
     return {
       id: row.id, symbol: row.symbol, experiment: row.experiment, optionType: row.optionType, contract: row.contractLabel, lotSize: row.lotSize, shownAt: row.shownAt.toISOString(),
       entryPremium: row.entryPremium, targetPremium: row.targetPremium, stopPremium: row.stopPremium, indexStop: row.indexStop, verdict: row.verdict, status: row.status,
@@ -531,7 +540,8 @@ async function buildView(now: number) {
   });
   const signals = reconcileLiveSignalsWithToday(data.signals, todayAll, now).map((sig) => {
     const validation = validationOf(sig.experiment);
-    return validationLabel(validation) ? { ...sig, validation: validationLabel(validation)!, ...(enforce && validationHold(validation) ? { notValidated: validationHold(validation) } : {}) } : sig;
+    const held = enforce ? validationHold(validation) : todayHold(todayRows.find((r) => r.status === "OPEN" && r.symbol === sig.symbol && r.experiment === sig.experiment), validation.tradingStatus === "SUSPENDED");
+    return validationLabel(validation) ? { ...sig, validation: validationLabel(validation)!, ...(held ? { notValidated: held } : {}) } : sig;
   });
   return { asOf: data.asOf, minutesIst: data.minutesIst, nextChance: nextChance(istMinutes(now), tradeDate), nextCheck: nextCheckInfo(istMinutes(now), tradeDate), dataStatus: data.dataStatus, eventToday: data.eventToday, guide: MONEY_GUIDE, signals, todaySignals, pastSignals,
     record: { ...radarRecord(all, tradeDate), losingStreak: losingStreak(all), hidden: hiddenRecord(allRows.filter((row) => row.hidden && !row.experiment.startsWith("SHADOW_"))), basis: "Real option quotes from this log, 1 lot after charges - separate from the research numbers (model prices)" } };

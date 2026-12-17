@@ -5,6 +5,8 @@ import * as instrumentRepository from "../repositories/instrument.repository.js"
 import { DEFAULT_BACKTEST_CONFIG, validateAcrossSymbols, type CrossSymbolValidation } from "./backtest.service.js";
 import { STRATEGY_CATALOG } from "./strategyCatalog.js";
 import { INDEX_UNDERLYINGS } from "./lockedTradeRules.js";
+import { env } from "../config/env.js";
+import { confirmsEdge, indexRealEvidence, parseEvidenceSource, parseStrategyPolicy, realEvidenceFor, type RealEvidenceRow } from "./optionsEvidencePolicy.js";
 
 /**
  * Which strategies have proven a profit after costs out of sample - the gate auto-pilot buys through - per market scope
@@ -75,12 +77,33 @@ export async function getVerdictFor(strategy: string, scope: StrategyScope, hori
   return verdicts.get(verdictKey(scope, horizonDays, strategy)) ?? null;
 }
 
+/** Real option-price evidence (OptionRealEvidence), read only when OPTIONS_EVIDENCE_SOURCE=REAL_CONFIRMED. */
+let realEvidence = new Map<string, RealEvidenceRow>();
+
+async function loadRealEvidence(): Promise<void> {
+  const rows = await prisma.optionRealEvidence.findMany({ select: { scope: true, horizonDays: true, strategy: true, classification: true, trades: true, profitFactor: true, netPnl: true, evidenceTo: true, computedAt: true } });
+  realEvidence = indexRealEvidence(rows ?? []);
+}
+
+/** The real-price evidence row for a strategy (REAL_CONFIRMED only; null otherwise or when none exists). */
+export async function getRealEvidenceFor(strategy: string, scope: StrategyScope, horizonDays: number): Promise<RealEvidenceRow | null> {
+  if (parseEvidenceSource(env.optionsV2?.evidenceSource) !== "REAL_CONFIRMED") return null;
+  await refresh();
+  return realEvidenceFor(realEvidence, scope, horizonDays, strategy);
+}
+
 async function load(): Promise<void> {
   await loadVerdicts().catch((error) => logger.warn({ error }, "Strategy verdict labels unavailable"));
+  const source = parseEvidenceSource(env.optionsV2?.evidenceSource);
+  const policy = parseStrategyPolicy(env.optionsV2?.strategyPolicy);
+  // Fail closed: under REAL_CONFIRMED an unreadable evidence table confirms nothing (empty map).
+  if (source === "REAL_CONFIRMED") await loadRealEvidence().catch((error) => { realEvidence = new Map(); logger.warn({ error }, "Real option-price evidence unavailable - nothing confirmed"); });
   const rows = await prisma.strategyVerdict.findMany({ where: { verdict: "EDGE" }, select: { scope: true, horizonDays: true, strategy: true } });
   const next = new Map<number, ProvenStrategies>();
   for (const row of rows) {
     if (row.scope !== "INDEX" && row.scope !== "STOCK") continue;
+    // Options v2 (OFF by default = unchanged): research-only strategies and modelled edges without real-price confirmation drop out.
+    if (!confirmsEdge({ scope: row.scope, horizonDays: row.horizonDays, strategy: row.strategy, source, policy, real: realEvidence })) continue;
     const byScope = next.get(row.horizonDays) ?? next.set(row.horizonDays, empty()).get(row.horizonDays)!;
     byScope[row.scope].add(row.strategy);
   }

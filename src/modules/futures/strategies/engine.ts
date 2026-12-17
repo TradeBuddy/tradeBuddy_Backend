@@ -1,4 +1,5 @@
 import { futuresValidation, validationHold, validationLabel } from "../../../services/validationGate.js";
+import { TODAY_NOTE } from "../../../services/todayGate.js";
 import { FuturesSignal } from "../types/futures.types.js";
 import { permissionFor, type RadarConfig } from "../configurations/radar.config.js";
 import type { BacktestEvidence, ClassificationStatus, Direction, FuturesPrediction, OpportunityStatus, Profitability, Readiness, ReadinessItem, ReasonCode, ReferenceLevels, RiskCheck, RiskLevel, StrategyResult } from "../types/radar.types.js";
@@ -112,6 +113,8 @@ export interface EngineContext {
   evidence?: ((strategyId: string, side: Side, context?: EvidenceContext) => BacktestEvidence) | null;
   /** Historical replay may surface unvalidated candidates to simulate them; this never enables a live order. */
   researchReplay?: boolean;
+  /** VALIDATION_GATE=TODAY (live radar only): is this candidate in profit after charges today? Replaces the evidence gate. */
+  todayCheck?: ((strategyId: string, side: Side) => { ok: boolean; detail: string }) | null;
   /** The broad market's daily trend (benchmark from `marketTrendFilter`). Undefined = not supplied (check skipped);
    *  null = supplied but unavailable (check unknown, not failed). */
   marketTrend?: MarketTrend | null;
@@ -247,10 +250,10 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
       structuralStopSpot: structuralStops.get(`${candidate.strategy.id}:${candidate.side}`) ?? null, zonesSpot: f.zones,
       lotSize: f.quote.lotSize, tickSize: f.quote.tickSize, cfg,
     });
-    const exitPolicyRr = rewardRiskAtExitPolicy(plan, f.profile);
+    const exitPolicyRr = rewardRiskAtExitPolicy(plan, f.profile, cfg.positionalRewardRiskBasis ?? "T1");
     exitPolicyNetRr = exitPolicyRr.value !== null ? exitPolicyRr.value : plan.netRewardRisk;
     const minNetRr = cfg.minimumNetRewardRiskByProfile?.[f.profile] ?? cfg.minimumNetRewardRisk;
-    const rrLabel = exitPolicyRr.basis === "T1" ? "at target 1 (EXIT-02)" : "at target 2 (trail/time exit: confirm historical R)";
+    const rrLabel = exitPolicyRr.basis === "T1" ? "at target 1 (EXIT-02)" : exitPolicyRr.basis === "T2" ? "at target 2 (positional T2 basis)" : "at target 2 (trail/time exit: confirm historical R)";
     check("Net reward-to-risk after charges", exitPolicyNetRr >= minNetRr, `${exitPolicyNetRr.toFixed(2)} (min ${minNetRr}) ${rrLabel}`);
   }
   // Expected-return view: BUY and SELL evaluated independently - each side's best eligible strategy, its own plan, its
@@ -295,7 +298,9 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
   let backtest: BacktestEvidence | null = null;
   let research = false;
   /** A paused style is still analysed (and research is paper tracked) but never READY. Replays simulate it regardless. */
-  const paused = !ctx.researchReplay && (cfg.pausedProfiles ?? []).includes(f.profile);
+  const todayGate = !ctx.researchReplay && ctx.todayCheck ? ctx.todayCheck : null;
+  let todayResult: { ok: boolean; detail: string } | null = null;
+  const paused = !ctx.researchReplay && !todayGate && (cfg.pausedProfiles ?? []).includes(f.profile);
   /**
    * Research (automatic forward paper tracking): the configured focus combinations, plus every strategy whose lifecycle
    * earned a forward test (HISTORICAL_PASSED / PAPER_TESTING / VALIDATED - calculations/lifecycle.ts). Paper tracking is
@@ -330,7 +335,16 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
         if (coverageCap === "WATCH") { status = "WATCH"; why("LOW_DATA_COVERAGE", `Data coverage ${coverage}% caps status at WATCH (needs 90% for READY)`); }
         else {
           backtest = ctx.evidence ? ctx.evidence(c.strategy.id, c.side, evidenceContext(c.strategy)) : null;
-          if (!paused && notPermitted(c)) { status = "WATCH"; research = inFocus(c, backtest); why("STRATEGY_NOT_PERMITTED", `${c.strategy.id} ${c.side} (${f.profile.toLowerCase()}) is not enabled for recommendations - research / investigation only`); }
+          if (todayGate) {
+            // Owner decision, reconfirmed 2026-12-15 after seeing the test (intraday lost ~Rs 650 a trade under this rule on
+            // 9,026 past trades): past results (paused styles, permissions, evidence) don't hold a setup; today's does.
+            // Every such READY carries TODAY_NOTE (based on today only).
+            todayResult = todayGate(c.strategy.id, c.side);
+            research = !todayResult.ok && inFocus(c, backtest);
+            status = todayResult.ok ? "READY" : "WATCH";
+            why(todayResult.ok ? "TODAY_IN_PROFIT" : "TODAY_NOT_IN_PROFIT", todayResult.ok ? `Today: ${todayResult.detail}. ${TODAY_NOTE}` : `Today: ${todayResult.detail}`);
+          }
+          else if (!paused && notPermitted(c)) { status = "WATCH"; research = inFocus(c, backtest); why("STRATEGY_NOT_PERMITTED", `${c.strategy.id} ${c.side} (${f.profile.toLowerCase()}) is not enabled for recommendations - research / investigation only`); }
           else if (paused) { status = "WATCH"; research = true; why("PROFILE_PAUSED", `${f.profile.toLowerCase()} suggestions are paused - this style lost money in past testing; paper tracked only`); }
           else if (!backtest && ctx.researchReplay) { status = "READY"; why("RESEARCH_REPLAY_ONLY", "Unvalidated candidate included for historical research; never an actionable live signal"); }
           else if (!backtest && !cfg.evidenceGate?.enabled) { status = "READY"; why("ALL_CHECKS_PASSED", "All technical and risk checks passed"); }
@@ -388,7 +402,8 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
     if (!byName("Net reward-to-risk after charges")) add("rr", "Valid entry, stop-loss and targets", "RISK", null, plan ? "plan built" : "no trade plan - no candidate strategy, or ATR / basis missing");
     if (paused) add("paused", "Trading style not paused", "RISK", false, `${f.profile.toLowerCase()} suggestions are paused - this style lost money in past testing`);
     const ev = candidateEvidence;
-    if (ev) add("validation", "Strategy historically validated", "VALIDATION", ev.passed, ev.detail);
+    if (todayResult) add("today", "In profit today after charges", "VALIDATION", todayResult.ok, todayResult.detail);
+    else if (ev) add("validation", "Strategy historically validated", "VALIDATION", ev.passed, ev.detail);
     const failing = items.find((i) => i.passed === false);
     const nextStep = status === "READY" ? null
       : status === "AVOID" ? `Avoid: ${codes.find((c) => !["SCORE_BELOW_READY", "DIRECTION_GAP", "SCORE_BELOW_WATCH"].includes(c.code))?.message ?? failing?.detail ?? "a mandatory check failed"}`

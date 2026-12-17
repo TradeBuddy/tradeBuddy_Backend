@@ -140,6 +140,13 @@ export const radarConfigSchema = z.object({
     SWING: z.number().min(0).default(1.5),
     POSITIONAL: z.number().min(0).default(2.0),
   }).default({}),
+  /**
+   * Where Positional reward-to-risk is measured (2026-12-14 Positional blocker trace). "T1" (default, unchanged) measures
+   * it at target 1 - which the plan always places at 1R - against a minimum of 2.0, so no Positional setup can ever pass
+   * (23,171 of 23,171 rejections in the long-history replay). "T2" measures it at target 2, where a 2.0 minimum is
+   * attainable; the exit must then also be at T2 (backtest exitAtTarget). Research switch - change only with evidence.
+   */
+  positionalRewardRiskBasis: z.enum(["T1", "T2"]).default("T1"),
   /** Legacy flat value kept for backward compat; engine prefers minimumNetRewardRiskByProfile when present. */
   minimumNetRewardRisk: z.number().min(0).default(1.5),
   /**

@@ -54,6 +54,10 @@ export interface RankedOpportunityDto {
   decay?: { travelledFraction: number; spotAtVersion: number; expectedMoveAtVersion: number | null } | null;
   /** Why it's held at WATCH/PAUSED (conflicts, unconfirmed direction change, event). */
   heldBack?: string[];
+  /** VALIDATION_GATE=TODAY: what today's READY rests on. */
+  todayNote?: string | null;
+  /** OPTIONS_PLAYBOOK=ON: this setup fits a trade type's tested rule (strategyPlaybook.ts). */
+  bestFit?: import("../services/strategyPlaybook.js").BestFitDto | null;
   /** C1 (signalQuality): BUY = may be offered as a trade; RESEARCH = multi-leg, research / advanced view only (no buy action). */
   surface?: "BUY" | "RESEARCH";
   /** The underlying's Radar decision (STRONG_SETUP ... NO_TRADE). */

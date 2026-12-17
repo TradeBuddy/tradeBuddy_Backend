@@ -25,10 +25,10 @@ const BACK_MONTH_DAYS = 28;
 
 export const SYNTHETIC_STRATEGIES = (Object.keys(STRATEGY_CATALOG) as StrategyType[]).filter((strategy) => !restrictionFor(strategy));
 
-type LegSpec = { action: "BUY" | "SELL"; optionType: "CE" | "PE"; at: number; back?: boolean };
+export type LegSpec = { action: "BUY" | "SELL"; optionType: "CE" | "PE"; at: number; back?: boolean };
 
 /** Leg layout in σ units from ATM (at: +1 = one expected move above spot). */
-const LAYOUT: Partial<Record<StrategyType, LegSpec[]>> = {
+export const LAYOUT: Partial<Record<StrategyType, LegSpec[]>> = {
   LONG_CALL: [{ action: "BUY", optionType: "CE", at: 0 }],
   LONG_PUT: [{ action: "BUY", optionType: "PE", at: 0 }],
   BULL_CALL_SPREAD: [{ action: "BUY", optionType: "CE", at: 0 }, { action: "SELL", optionType: "CE", at: 1 }],

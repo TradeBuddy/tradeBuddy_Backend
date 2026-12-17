@@ -8,15 +8,15 @@ import { prisma } from "../src/config/database.js";
 import { getHistoricalCandles } from "../src/integrations/upstox/upstox.client.js";
 import { mapCandleTuple } from "../src/integrations/upstox/upstox.mapper.js";
 import * as candleRepo from "../src/repositories/candle.repository.js";
-import { getAccessToken } from "../src/services/connection.service.js";
+import { marketDataToken } from "../src/services/marketDataStore/derivativeHistory.service.js";
 import { listContracts } from "../src/modules/futures/services/futuresContracts.service.js";
 
 const DAY = 86_400_000, IST = 19_800_000;
 const from = Date.parse(`${process.env.FROM ?? "2026-09-30"}T00:00:00Z`);
 const iso = (t: number) => new Date(t + IST).toISOString().slice(0, 10);
-const conn = await prisma.brokerConnection.findFirst({ where: { broker: "UPSTOX", status: "CONNECTED" }, orderBy: { lastTokenUpdatedAt: "desc" } });
-if (!conn) throw new Error("No Upstox connection");
-const token = await getAccessToken(conn.userId);
+// The central admin Upstox account that feeds every user (per-user logins are no longer used).
+const token = await marketDataToken();
+if (!token) throw new Error("No connected central Upstox account - log in from the admin panel first.");
 // Upstox rate-limits bursts (HTTP 429, Cloudflare 1015): start after a cool-down, pace at ~1 request/second, back off on 429.
 await new Promise((r) => setTimeout(r, Number(process.env.COOLDOWN_MS ?? 180_000)));
 const keys = [...new Set((await listContracts()).map((c) => c.spotInstrumentKey).filter((k): k is string => !!k))];

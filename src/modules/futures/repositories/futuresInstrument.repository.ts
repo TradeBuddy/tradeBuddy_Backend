@@ -35,6 +35,38 @@ export function findCandles(instrumentId: string, interval: string, from: Date, 
   });
 }
 
+/**
+ * Session-aligned intraday bars (09:15 IST buckets of `minutes`, clipped at the session end) built in Postgres from the
+ * stored 1-minute candles - the long history (1-minute candles reach back to 2022) for research replays. Same shape as
+ * findCandles; open interest is not on spot candles.
+ */
+export async function aggregateMinuteCandles(instrumentId: string, minutes: number, from: Date, to: Date) {
+  const step = minutes * 60;
+  const rows = await prisma.$queryRaw<Array<{ timestamp: Date; open: unknown; high: unknown; low: unknown; close: unknown; volume: unknown }>>`
+    WITH m AS (
+      SELECT timestamp, open, high, low, close, volume,
+             (timestamp + interval '5 hours 30 minutes')::date AS d,
+             floor((extract(epoch FROM (timestamp + interval '5 hours 30 minutes')::time) - 33300) / ${step}) AS idx
+      FROM "Candle"
+      WHERE "instrumentId" = ${instrumentId} AND interval = '1minute' AND timestamp >= ${from} AND timestamp <= ${to}
+    )
+    SELECT (d + make_interval(secs => 33300 + idx * ${step})) - interval '5 hours 30 minutes' AS timestamp,
+           (array_agg(open ORDER BY timestamp))[1] AS open, max(high) AS high, min(low) AS low,
+           (array_agg(close ORDER BY timestamp DESC))[1] AS close, sum(volume) AS volume
+    FROM m WHERE idx >= 0 AND idx * ${step} < 22500
+    GROUP BY d, idx ORDER BY 1`;
+  return rows.map((r) => ({ timestamp: r.timestamp, open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume, openInterest: null }));
+}
+
+/** Every stored 5-minute futures candle (with OI) of an underlying, all contracts, by expiry then time. */
+export function findFuturesFiveMinute(underlying: string) {
+  return prisma.$queryRaw<Array<{ expiry: Date; timestamp: Date; open: unknown; high: unknown; low: unknown; close: unknown; volume: unknown; oi: unknown }>>`
+    SELECT i.expiry, c.timestamp, c.open, c.high, c.low, c.close, c.volume, c."openInterest" AS oi
+    FROM "Candle" c JOIN "Instrument" i ON i.id = c."instrumentId"
+    WHERE i."instrumentType" = 'FUTURE' AND i."underlyingSymbol" = ${underlying} AND c.interval = '5minute' AND i.expiry IS NOT NULL
+    ORDER BY i.expiry, c.timestamp`;
+}
+
 /** HIGH-risk market events overlapping [from, to]. */
 export function findHighImpactEvents(from: Date, to: Date) {
   return prisma.marketEvent.findMany({

@@ -139,7 +139,8 @@ export function buildTradePlan(input: {
  * exits at T1, and is not a reward at all for a trailing / time exit, whose realised R can only come from evidence
  * (the strategy's historical expectancy in R). Pure; NOT wired into the live gate - PROPOSED, pending approval.
  */
-export function rewardRiskAtExitPolicy(plan: Pick<TradePlan, "rewardRiskByTarget">, profile: Profile): { value: number | null; basis: "T1" | "EVIDENCE_REQUIRED"; note: string } {
+export function rewardRiskAtExitPolicy(plan: Pick<TradePlan, "rewardRiskByTarget">, profile: Profile, positionalBasis: "T1" | "T2" = "T1"): { value: number | null; basis: "T1" | "T2" | "EVIDENCE_REQUIRED"; note: string } {
+  if (profile === "POSITIONAL" && positionalBasis === "T2") return { value: plan.rewardRiskByTarget[1], basis: "T2", note: "Positional measured at T2 (research switch positionalRewardRiskBasis=T2)" };
   if (profile === "POSITIONAL") return { value: plan.rewardRiskByTarget[0], basis: "T1", note: "Positional exits at T1 (EXIT-02) - reward measured at T1" };
   return {
     value: null,

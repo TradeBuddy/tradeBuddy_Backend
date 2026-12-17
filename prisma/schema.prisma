@@ -445,6 +445,34 @@ model StrategyVerdict {
   @@id([scope, horizonDays, strategy])
 }
 
+/// Options strategy evidence from the REAL option-price backtest (optionsRealBacktest/v2, Upstox 1-minute contract
+/// candles), not Black-Scholes premiums. Written by scripts/optionsResearchV2.ts --save-evidence. Execution is
+/// ESTIMATED from candles (no historical bid/ask): never a verified fill. Read by strategyEvidence.service.ts only
+/// when OPTIONS_EVIDENCE_SOURCE=REAL_CONFIRMED. Added 2026-12-14.
+model OptionRealEvidence {
+  /// INDEX | STOCK
+  scope              String
+  horizonDays        Int
+  strategy           String
+  /// Engine configuration the evidence comes from (e.g. D = corrected engine + research-only set removed).
+  configId           String
+  engineVersion      String
+  /// VALIDATED | PRELIMINARY | RESEARCH_ONLY | INSUFFICIENT_DATA | NOT_VALIDATED | DISABLED
+  classification     String
+  trades             Int
+  netPnl             Float
+  profitFactor       Float?
+  avgR               Float?
+  profitableWindows  Float?
+  holmP              Float?
+  evidenceFrom       DateTime
+  evidenceTo         DateTime
+  computedAt         DateTime
+  reasons            String[]
+
+  @@id([scope, horizonDays, strategy])
+}
+
 model Position {
   id           String       @id @default(cuid())
   userId       String
@@ -1745,4 +1773,25 @@ model RegistrationOtp {
   @@index([phone, createdAt])
   @@index([email])
   @@index([expiresAt])
+}
+
+/// One unit of Upstox history download (an expired contract's candles, or one day's live capture of a contract):
+/// lets the nightly backfill resume where it stopped and never re-download finished work.
+model DataBackfillItem {
+  id           String   @id @default(cuid())
+  /// e.g. "expired:NSE_FO|54452|24-04-2025:1minute" or "daily:2026-12-10:NSE_FO|54452:1minute"
+  key          String   @unique
+  kind         String
+  underlying   String
+  expiry       String?
+  /// PENDING | DONE | EMPTY (Upstox returned no candles) | FAILED
+  status       String
+  rows         Int      @default(0)
+  attempts     Int      @default(0)
+  error        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([kind, status])
+  @@index([underlying, expiry])
 }

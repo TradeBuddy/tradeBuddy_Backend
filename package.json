@@ -38,18 +38,14 @@
     "options:history": "tsx scripts/optionHistory.ts",
     "options:real-closes": "tsx scripts/optionsRealCloses.ts",
     "futures:replay": "tsx scripts/futuresReplay.ts",
-    "replay:exits": "tsx scripts/replayExitRules.ts",
-    "stress:exits": "tsx scripts/stressExitRules.ts",
     "paper:report": "tsx scripts/paperReport.ts",
-    "backtest:stress": "tsx scripts/stressBacktest.ts",
     "backtest:timeframes": "tsx scripts/backtestTimeframes.ts",
     "backtest:universe": "tsx scripts/backtestUniverse.ts",
     "backtest:ready": "tsx scripts/backtestReady.ts",
-    "replay:signal-rules": "tsx scripts/replaySignalRules.ts",
-    "study:signal-backtest": "tsx scripts/signalBacktestStudy.ts",
-    "analyze:score-cutoff": "tsx scripts/scoreCutoffAnalysis.ts",
     "report:eod": "tsx scripts/endOfDayReport.ts",
-    "backup": "tsx scripts/backup.ts"
+    "backup": "tsx scripts/backup.ts",
+    "data": "tsx scripts/marketData.ts",
+    "data:resume": "caffeinate -i env MAX_REQUESTS=200000 DERIVATIVE_HISTORY_PAUSE_MS=950 tsx scripts/marketData.ts backfill"
   },
   "dependencies": {
     "@prisma/client": "^5.20.0",

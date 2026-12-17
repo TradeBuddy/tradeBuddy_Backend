@@ -30,6 +30,9 @@ import { isSchemaCurrent } from "./schemaState.js";
 import * as trackedTradeRepository from "../repositories/trackedTrade.repository.js";
 import { STRATEGY_CATALOG, STRATEGY_LABELS, strategyBias } from "./strategyCatalog.js";
 import { assignClusters, selectBestAdvice } from "./advice.service.js";
+import { applyBestFit } from "./strategyPlaybook.js";
+import { optionTodayKey, resetToday, TODAY_NOTE } from "./todayGate.js";
+import { validationGateMode } from "./validationGate.js";
 import { decayThreshold, edgeGateBlocks, isResearchOnlyStrategy } from "./signalQuality.js";
 import { getProvenStrategies, horizonForTraderType, scopeOf, type ProvenStrategies } from "./strategyEvidence.service.js";
 import { evaluateSafeMode, getSafeModePolicy } from "./safeMode.service.js";
@@ -828,6 +831,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
           // continues keeps its READY state (signalBase below), so broadcasting "superseded (market moved)" on
           // every re-pick would just be contradictory noise - the refreshed strikes show on the next list refresh.
           if (levelBreak !== null) {
+            resetToday(optionTodayKey(symbol, opp.strategy));
             broadcastAlert({
               id: `${oppKey}:v${prevState.version}:superseded`,
               type: "STATE_CHANGE",
@@ -928,7 +932,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
               newState: status,
               confidenceScore: opp.score,
               scoreShift: scoreDelta,
-              message: `${symbol} ${STRATEGY_LABELS[opp.strategy]} changed state from ${baseline.status} to ${status} (Score: ${opp.score}). ${status === "READY" ? "Review the entry trigger and risk limits before entering." : "Review this setup before entering; for an existing position, check its locked-trade exit plan."}`,
+              message: `${symbol} ${STRATEGY_LABELS[opp.strategy]} changed state from ${baseline.status} to ${status} (Score: ${opp.score}). ${status === "READY" ? `Review the entry trigger and risk limits before entering.${validationGateMode() === "TODAY" ? ` ${TODAY_NOTE}.` : ""}` : "Review this setup before entering; for an existing position, check its locked-trade exit plan."}`,
               timestamp,
             });
           } else if (Math.abs(scoreDelta) >= 12 && now - baseline.lastScoreAlertAt >= SCORE_ALERT_MIN_INTERVAL_MS) {
@@ -984,6 +988,9 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
           netGreeks: opp.netGreeks ?? opp.payoff.netGreeks ?? null,
           probabilityOfProfit: opp.probabilityOfProfit ?? opp.payoff.probabilityOfProfit ?? null,
           reason: opp.reason,
+          // A READY held by the hysteresis band has no fresh note from this scan - the warning is still shown.
+          ...(status === "READY" && validationGateMode() === "TODAY" ? { todayNote: opp.todayNote ?? `${TODAY_NOTE}.` } : {}),
+          ...(opp.bestFit ? { bestFit: opp.bestFit } : {}),
           riskWarning: opp.payoff.riskWarning,
           riskCheck: opp.riskCheck,
           invalidationConditions: opp.invalidationConditions,
@@ -1363,7 +1370,7 @@ export async function personalizeSummary(summary: RadarSummaryDto, userId: strin
   try {
     const user = await userRepository.findById(userId);
     const proven = await getProvenStrategies(horizonForTraderType(user?.traderType ?? null)).catch(() => null);
-    const listed = applyBuySurfaceRules(out.topOpportunities, proven);
+    const listed = applyBestFit(applyBuySurfaceRules(out.topOpportunities, proven), user?.traderType);
     return { ...out, topOpportunities: listed, bestAdvice: selectBestAdvice(assignClusters(listed)) };
   } catch (err) {
     logger.debug({ err, userId }, "Could not apply buy-surface rules");

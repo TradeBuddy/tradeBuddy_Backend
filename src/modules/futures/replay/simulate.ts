@@ -81,7 +81,15 @@ export function statusEpisodes(scans: ReplayScan[], statuses: ReplayScan["classS
   return out.sort((a, b) => a.scan.t - b.scan.t);
 }
 
-export type EntryMethod = "ENTRY_ZONE" | "NEXT_OPEN" | "CONFIRM_1" | "CONFIRM_2" | "DELAY_1_BAR";
+/**
+ * Research entries (2026-12-14, late-entry study): PULLBACK_EMA = limit at the entry bar's EMA21 within the next
+ * PULLBACK_BARS bars (unfilled if never touched); RETEST = limit half an ATR back toward the signal bar's close;
+ * NOT_EXTENDED = the entry zone, skipped when price is already more than MAX_EXTENSION_ATR beyond EMA21 in the trade's
+ * direction; BEFORE_1430 = the entry zone, no new intraday entry at or after 14:30 IST.
+ */
+export type EntryMethod = "ENTRY_ZONE" | "NEXT_OPEN" | "CONFIRM_1" | "CONFIRM_2" | "DELAY_1_BAR" | "PULLBACK_EMA" | "RETEST" | "NOT_EXTENDED" | "BEFORE_1430";
+export const PULLBACK_BARS: Record<string, number> = { INTRADAY: 4, SWING: 7, POSITIONAL: 6 };
+export const MAX_EXTENSION_ATR = 1.5;
 export type StopMethod = { kind: "ORIGINAL" } | { kind: "PERCENT"; value: number } | { kind: "ATR"; value: number };
 export type ExitMethod =
   | { kind: "ORIGINAL" }
@@ -189,7 +197,23 @@ export function simulate(rec: Recommendation, ctx: SeriesContext, lotSize: numbe
   let rawFill: number | null = null;
   const next = bars[i + 1];
   if (profile === "INTRADAY" && istDay(next.time) !== istDay(bars[i].time)) return { trade: null, notExecuted: "Intraday signal on the session's last bar - no same-day bar to fill on" };
-  if (sc.entry === "ENTRY_ZONE") {
+  const ema = s.indicators.ema21;
+  const atrNow = s.indicators.atr ?? 0;
+  if (sc.entry === "NOT_EXTENDED" && ema && atrNow > 0 && (dir * (s.price - ema)) / atrNow > MAX_EXTENSION_ATR) return { trade: null, notExecuted: `Skipped: price already ${((dir * (s.price - ema)) / atrNow).toFixed(1)} ATR beyond EMA21 (max ${MAX_EXTENSION_ATR})` };
+  if (sc.entry === "BEFORE_1430" && profile === "INTRADAY" && ((s.t + 19_800_000) % 86_400_000) >= 14.5 * 3_600_000) return { trade: null, notExecuted: "Skipped: no new intraday entry at or after 14:30 IST" };
+  if (sc.entry === "PULLBACK_EMA" || sc.entry === "RETEST") {
+    const limit = sc.entry === "PULLBACK_EMA" ? ema ?? null : bars[i].close - dir * 0.5 * atrNow;
+    if (limit === null || !(atrNow > 0)) return { trade: null, notExecuted: "No EMA21 / ATR for a pullback entry" };
+    const n = PULLBACK_BARS[profile] ?? 4;
+    let hit = -1;
+    for (let k = 1; k <= n && i + k < bars.length; k++) {
+      const b = bars[i + k];
+      if (profile === "INTRADAY" && istDay(b.time) !== istDay(bars[i].time)) break;
+      if (dir === 1 ? b.low <= limit : b.high >= limit) { hit = i + k; rawFill = dir === 1 ? Math.min(b.open, limit) : Math.max(b.open, limit); break; }
+    }
+    if (hit < 0) return { trade: null, notExecuted: `Pullback to ${limit.toFixed(2)} not reached within ${n} bars` };
+    fillIndex = hit;
+  } else if (sc.entry === "ENTRY_ZONE" || sc.entry === "NOT_EXTENDED" || sc.entry === "BEFORE_1430") {
     const lo = s.entryMin!;
     const hi = s.entryMax!;
     if (next.open >= lo && next.open <= hi) rawFill = next.open;
@@ -213,7 +237,7 @@ export function simulate(rec: Recommendation, ctx: SeriesContext, lotSize: numbe
     rawFill = bars[fillIndex].open;
   }
   if (profile === "INTRADAY" && istDay(bars[fillIndex].time) !== istDay(bars[i].time)) return { trade: null, notExecuted: "Intraday signal at the session close - no same-day fill" };
-  const fill = rawFill * (1 + dir * slip);
+  const fill = (rawFill as number) * (1 + dir * slip);
 
   // --- stop and target ----------------------------------------------------------------------------------------------
   const atr = s.indicators.atr ?? 0;
@@ -302,7 +326,7 @@ export function simulate(rec: Recommendation, ctx: SeriesContext, lotSize: numbe
       barsToStop: exit.reason === "STOP" || exit.reason === "AMBIGUOUS_STOP" || exit.reason === "TRAIL" ? exit.index - fillIndex : null,
       fillIndex, exitIndex: exit.index, filledAtOpen: rawFill === bars[fillIndex].open,
       targetOnFillBar: exit.reason === "TARGET" && exit.index === fillIndex && rawFill !== bars[fillIndex].open,
-      rawEntry: rawFill, rawExit: exit.price,
+      rawEntry: rawFill as number, rawExit: exit.price,
     },
   };
 }

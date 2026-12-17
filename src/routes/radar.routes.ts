@@ -37,6 +37,7 @@ router.get("/timeframes/profiles", authMiddleware, radarController.getTimeframeP
 router.get("/indicator-signals", ...premium, radarController.getIndicatorSignals);
 // Live option prices from the shared feed: the caller's own Upstox connection is required, like the rest of the live radar.
 router.get("/auto-signals", ...liveAccess, radarController.getAutoSignals);
+router.get("/real-money", authMiddleware, radarController.getRealMoney);
 router.get("/timeframes/:symbol", ...premium, validate(timeframeQuerySchema, "query"), radarController.getTimeframes);
 
 export default router;

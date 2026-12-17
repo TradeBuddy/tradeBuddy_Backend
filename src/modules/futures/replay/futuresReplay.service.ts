@@ -24,6 +24,10 @@ import { compareFilters, dailyContext, FILTER_STUDY_MIN_TRADES, sectorDirection,
 import { auditTrades, EVALUATION_VERSION, experimentOf, intelFor, toEvalTrade, type IntelRecord, type TaggedTrade } from "./strategyIntel.js";
 import { degradationOf, metricsOf, type EvalTrade, type StrategyMetrics, type ValidationRequirements } from "../calculations/strategyValidation.js";
 import { flatten } from "../services/futuresSignal.service.js";
+import { env } from "../../../config/env.js";
+import { marketDataConfigSchema } from "../configurations/marketData.config.js";
+import { futuresContextAt, type CandleOI } from "./historicalContext.js";
+import type { HistoricalFuturesContext } from "../strategies/backtest.js";
 
 /**
  * Futures signal replay and validation (research only - never places orders, never activates a strategy).
@@ -46,7 +50,17 @@ export const NAMED_STRATEGIES = [
   "Failed Breakout Reversal", "Previous Day High/Low Breakout",
 ];
 
-export interface ReplayOptions { profiles?: Profile[]; symbols?: string[]; rules?: Partial<ValidationRules>; outDir?: string }
+export interface ReplayOptions {
+  profiles?: Profile[]; symbols?: string[]; rules?: Partial<ValidationRules>; outDir?: string;
+  /** Research: build 15m / 1h bars from the stored 1-minute history (2022 on) and weekly bars from daily, not the short native intervals. */
+  longHistory?: boolean;
+  /** Research: feed point-in-time futures price / OI context from the stored near-month 5-minute futures candles. */
+  futuresContext?: boolean;
+  /** Research: give index futures the near-month contract's real traded volume (index spot has none); index bars before the futures data are dropped. Needs futuresContext. */
+  indexFuturesVolume?: boolean;
+  /** Research: radar configuration overrides for this run only (e.g. positionalRewardRiskBasis). */
+  radarOverride?: Partial<RadarConfig>;
+}
 
 interface ProfileRun {
   profile: Profile;
@@ -90,6 +104,10 @@ function scenariosFor(profile: Profile): Scenario[] {
     v("E02", "Entry: one confirmation candle", { entry: "CONFIRM_1" }),
     v("E03", "Entry: two confirmation candles", { entry: "CONFIRM_2" }),
     v("E04", "Entry: delayed one bar", { entry: "DELAY_1_BAR" }),
+    v("E05", "Entry: pullback to EMA21 (limit, unfilled if not touched)", { entry: "PULLBACK_EMA" }),
+    v("E06", "Entry: retest half an ATR back (limit)", { entry: "RETEST" }),
+    v("E07", "Entry: skip when already > 1.5 ATR beyond EMA21", { entry: "NOT_EXTENDED" }),
+    v("E08", "Entry: no new intraday entry at or after 14:30", { entry: "BEFORE_1430" }),
     v("L01", "Stop: 0.25% fixed", { entry: "NEXT_OPEN", stop: { kind: "PERCENT", value: 0.25 } }),
     v("L02", "Stop: 0.50% fixed", { entry: "NEXT_OPEN", stop: { kind: "PERCENT", value: 0.5 } }),
     v("L03", "Stop: 0.75% fixed", { entry: "NEXT_OPEN", stop: { kind: "PERCENT", value: 0.75 } }),
@@ -116,9 +134,36 @@ function scenariosFor(profile: Profile): Scenario[] {
   ];
 }
 
+/** Weekly bars (Monday 00:00 IST) from daily bars. */
+function weeklyFromDaily(daily: Bar[]): Bar[] {
+  const out: Bar[] = [];
+  for (const b of daily) {
+    const istDayNo = Math.floor((b.time + 19_800_000) / DAY);
+    const monday = (istDayNo - ((istDayNo + 3) % 7)) * DAY - 19_800_000; // 1970-01-01 was a Thursday
+    const last = out[out.length - 1];
+    if (last && last.time === monday) {
+      last.high = Math.max(last.high, b.high); last.low = Math.min(last.low, b.low); last.close = b.close;
+      last.volume = (last.volume ?? 0) + (b.volume ?? 0);
+    } else out.push({ ...b, time: monday });
+  }
+  return out;
+}
+
+let LONG_HISTORY = false;
+const MINUTE_TF: Partial<Record<Timeframe, number>> = { "15minute": 15, "1hour": 60 };
+
 async function loadBars(instrumentId: string, tf: Timeframe, hasVolume: boolean, now: number, cache: Map<string, Bar[]>): Promise<Bar[]> {
   const key = tf === "4hour" ? "1hour" : tf;
-  if (!cache.has(key)) cache.set(key, closedBars(toBars(await repo.findCandles(instrumentId, key, new Date(now - HISTORY_DAYS * DAY), new Date(now)), hasVolume), key as Timeframe, now));
+  if (!cache.has(key)) {
+    const from = new Date(now - HISTORY_DAYS * DAY), to = new Date(now);
+    let rows: Awaited<ReturnType<typeof repo.findCandles>> | null = null;
+    if (LONG_HISTORY && MINUTE_TF[key as Timeframe]) {
+      const agg = await repo.aggregateMinuteCandles(instrumentId, MINUTE_TF[key as Timeframe]!, from, to);
+      if (agg.length) rows = agg as unknown as typeof rows;
+    }
+    if (LONG_HISTORY && key === "week") cache.set(key, closedBars(weeklyFromDaily(await loadBars(instrumentId, "day", hasVolume, now, cache)), "week", now));
+    else cache.set(key, closedBars(toBars(rows ?? await repo.findCandles(instrumentId, key, from, to), hasVolume), key as Timeframe, now));
+  }
   const base = cache.get(key)!;
   return tf === "4hour" ? aggregateTo4h(base, now) : base;
 }
@@ -137,6 +182,79 @@ async function contextInputs(now: number): Promise<{ calendar: CalendarEvent[]; 
   const calendar = rows.map((e) => ({ t: e.startDate.getTime(), name: e.name, markets: e.marketsAffected })).sort((a, b) => a.t - b.t);
   const vixId = (await repo.findIdsByKeys(["NSE_INDEX|India VIX"]))[0]?.id;
   return { calendar, vixDaily: vixId ? await loadBars(vixId, "day", false, now, new Map()) : null };
+}
+
+// --- Futures context from the stored near-month 5-minute futures (research) ---------------------------------------------
+
+let FUTURES_CONTEXT = false;
+let INDEX_FUTURES_VOLUME = false;
+
+/**
+ * Near-month futures volume per 5-minute bucket (bucket start ms), rolled with the same rule as the OI context.
+ * Contracts are visited nearest expiry first, so each bucket takes the nearest contract still before its roll date.
+ */
+async function nearMonthVolume(underlying: string): Promise<Map<number, number>> {
+  const out = new Map<number, number>();
+  for (const c of await futuresSeries(underlying)) for (const m of c.minutes) {
+    const start = m.time - 240_000;
+    if (start < c.expiryAt - ROLL_MS && !out.has(start) && m.volume !== null) out.set(start, m.volume);
+  }
+  return out;
+}
+/** Bars with the futures volume of their buckets; bars before the first futures bucket are dropped (no volume is invented). */
+function withFuturesVolume(bars: Bar[], tfMs: number, vol: Map<number, number>): Bar[] {
+  if (!vol.size) return bars;
+  const first = Math.min(...vol.keys());
+  return bars.filter((b) => b.time >= first).map((b) => {
+    let v = 0;
+    for (let t = b.time; t < b.time + tfMs; t += 300_000) v += vol.get(t) ?? 0;
+    return { ...b, volume: v };
+  });
+}
+const futuresCache = new Map<string, Promise<Array<{ expiryAt: number; minutes: CandleOI[]; daily: CandleOI[] }>>>();
+const ROLL_MS = 2 * DAY; // roll to the next contract two days before expiry (liquidity moves before the last day)
+
+/** Every stored contract of an underlying: 5-minute candles + per-day closing price / OI, by expiry. */
+function futuresSeries(underlying: string) {
+  if (!futuresCache.has(underlying)) futuresCache.set(underlying, (async () => {
+    const rows = await repo.findFuturesFiveMinute(underlying);
+    const byExpiry = new Map<number, CandleOI[]>();
+    for (const r of rows) {
+      const e = r.expiry.getTime();
+      if (!byExpiry.has(e)) byExpiry.set(e, []);
+      // A 5-minute bar's close is known at time + 5 min; shifted by +4 min so lastClosedMinute's "time + 1 min" = its real close (no look-ahead).
+      byExpiry.get(e)!.push({ time: r.timestamp.getTime() + 240_000, open: Number(r.open), high: Number(r.high), low: Number(r.low), close: Number(r.close), volume: r.volume === null ? null : Number(r.volume), oi: r.oi === null ? null : Number(r.oi) });
+    }
+    return [...byExpiry].filter(([, m]) => m.length).sort((a, b) => a[0] - b[0]).map(([e, minutes]) => {
+      const daily: CandleOI[] = [];
+      for (const m of minutes) {
+        const day = Math.floor((m.time + 19_800_000) / DAY) * DAY - 19_800_000;
+        const last = daily[daily.length - 1];
+        if (last && last.time === day) { last.close = m.close; if (m.oi !== null) last.oi = m.oi; }
+        else daily.push({ time: day, open: m.open, high: m.high, low: m.low, close: m.close, volume: null, oi: m.oi });
+      }
+      // Stored expiry = the expiry date's 23:59:59 IST; the contract settles at 15:30 IST that day.
+      return { expiryAt: Math.floor((e + 19_800_000) / DAY) * DAY - 19_800_000 + 15.5 * 3_600_000, minutes, daily };
+    });
+  })());
+  return futuresCache.get(underlying)!;
+}
+
+/** Point-in-time futures context: the near-month contract live at t (rolled two days before expiry). */
+async function nearMonthContext(underlying: string, segment: "INDEX" | "STOCK", entry: Bar[], entryMinutes: number): Promise<((t: number) => HistoricalFuturesContext | null) | undefined> {
+  const series = await futuresSeries(underlying);
+  if (!series.length) return undefined;
+  const md = marketDataConfigSchema.parse({});
+  const spotClose = new Map<number, number>();
+  for (const b of entry) spotClose.set(b.time + entryMinutes * 60_000, b.close);
+  return (t: number) => {
+    const contract = series.find((s) => s.expiryAt - ROLL_MS > t && s.minutes[0].time <= t);
+    if (!contract) return null;
+    return futuresContextAt({
+      t, minutes: contract.minutes, daily: contract.daily, expiryAt: contract.expiryAt, spotAt: spotClose.get(t) ?? null, segment,
+      riskFreeRate: env.market.riskFreeRate, dividendYield: md.stockDividendYield, observationWindow: 3, stepMinutes: 5, maxStalenessMs: 10 * 60_000, sector: null,
+    });
+  };
 }
 
 // --- Phase 1: data audit ------------------------------------------------------------------------------------------------
@@ -221,7 +339,14 @@ async function replayProfile(profile: Profile, radar: RadarConfig, configVersion
       entry: await loadBars(id, tfs.entry, hasVolume, now, cache), confirmation: await loadBars(id, tfs.confirmation, hasVolume, now, cache),
       primary: await loadBars(id, tfs.primary, hasVolume, now, cache), daily: await loadBars(id, "day", hasVolume, now, cache),
     };
-    const bySet = scanSymbolSets({ underlying: c.underlying, segment: c.segment, profile, bars, lotSize: c.lotSize, tickSize: c.tickSize || 0.05, radar, configVersion, assumedSpreadPercent: bt.assumedSpreadPercent, eventAt, sets, ...(marketDaily ? { marketDaily } : {}), calendar, ...(vixDaily ? { vixDaily } : {}) });
+    if (FUTURES_CONTEXT && INDEX_FUTURES_VOLUME && c.segment === "INDEX") {
+      const vol = await nearMonthVolume(c.underlying);
+      const ms = (tf: Timeframe) => (tf === "15minute" ? 900_000 : tf === "1hour" ? 3_600_000 : tf === "4hour" ? 14_400_000 : 0);
+      if (ms(tfs.entry)) bars.entry = withFuturesVolume(bars.entry, ms(tfs.entry), vol);
+    }
+    const contextAt = FUTURES_CONTEXT ? await nearMonthContext(c.underlying, c.segment, bars.entry, ENTRY_MINUTES[profile]) : undefined;
+    const bySet = scanSymbolSets({ underlying: c.underlying, segment: c.segment, profile, bars, lotSize: c.lotSize, tickSize: c.tickSize || 0.05, radar, configVersion, assumedSpreadPercent: bt.assumedSpreadPercent, eventAt, sets, ...(marketDaily ? { marketDaily } : {}), calendar, ...(vixDaily ? { vixDaily } : {}), ...(contextAt ? { contextAt } : {}) });
+    futuresCache.delete(c.underlying); // ~100k futures candles per underlying: reloaded per profile rather than kept
     const scans = bySet.COMBINED;
     if (!scans.length) continue;
     run.symbols.push(c.underlying);
@@ -777,9 +902,13 @@ export function intelligenceTables(records: IntelRecord[], experiments: ReturnTy
 export async function runReplay(opts: ReplayOptions = {}) {
   void radarConfig; void backtestConfig;
   const now = Date.now();
+  LONG_HISTORY = !!opts.longHistory;
+  FUTURES_CONTEXT = !!opts.futuresContext;
+  INDEX_FUTURES_VOLUME = !!opts.indexFuturesVolume;
   await reconcileAbandonedRuns(now).catch(() => 0);
   const rules: ValidationRules = { ...DEFAULT_RULES, ...opts.rules };
   const radarActive = await getActive<RadarConfig>(RADAR_CONFIG_KEY);
+  const radarPayload: RadarConfig = { ...radarActive.payload, ...(opts.radarOverride ?? {}) };
   const bt = (await getActive<BacktestConfig>(BACKTEST_CONFIG_KEY)).payload;
   const runRow = await prisma.futuresReplayRun.create({ data: { status: "RUNNING", params: JSON.parse(JSON.stringify({ ...opts, rules, radarConfigVersion: radarActive.version })), startedAt: new Date() } });
   const outDir = opts.outDir ?? path.resolve("storage/futures-replay", runRow.id);
@@ -797,7 +926,7 @@ export async function runReplay(opts: ReplayOptions = {}) {
     });
     for (const profile of opts.profiles ?? PROFILES) {
       const t0 = Date.now();
-      const r = await replayProfile(profile, radarActive.payload, radarActive.version, bt, opts.symbols, now, scansGz);
+      const r = await replayProfile(profile, radarPayload, radarActive.version, bt, opts.symbols, now, scansGz);
       runs.push(r);
       logger.info({ profile, scans: r.scanCount, recommendations: r.recommendations.length, seconds: Math.round((Date.now() - t0) / 1000) }, "Futures replay: profile done");
     }
@@ -805,7 +934,7 @@ export async function runReplay(opts: ReplayOptions = {}) {
     await scansClosed;
     const live = await getPredictions({ limit: 500 }).catch(() => null);
     const built = buildTables(runs, rules, audit, live);
-    const intel = strategyIntelligence(runs, radarActive.payload, bt, rules, await forwardEvidence(radarActive.payload.validation.paperEvidenceTracks).catch(() => new Map()));
+    const intel = strategyIntelligence(runs, radarPayload, bt, rules, await forwardEvidence(radarPayload.validation.paperEvidenceTracks).catch(() => new Map()));
     const filterRows = compareFilters(runs.flatMap((r) => r.filterStudy), { minTrades: FILTER_STUDY_MIN_TRADES });
     const tables = [classificationTable(runs), ...built.tables, ...intelligenceTables(intel.records, intel.experiments), ...(filterRows.length ? [filterComparisonTable(filterRows)] : [])];
     const { verdicts } = built;
@@ -840,7 +969,7 @@ export async function runReplay(opts: ReplayOptions = {}) {
     const json = (x: unknown) => JSON.parse(JSON.stringify(x));
     await prisma.futuresStrategyValidation.createMany({ skipDuplicates: true, data: intel.records.map((r) => ({
       runId: runRow.id, profile: r.profile, strategyId: r.strategyId, strategyVersion: r.strategyVersion, side: r.side, status: r.status, evidenceStatus: r.evidenceStatus,
-      validationVersion: radarActive.payload.validation.version, evaluationVersion: EVALUATION_VERSION, reliabilityVersion: radarActive.payload.reliability.version,
+      validationVersion: radarPayload.validation.version, evaluationVersion: EVALUATION_VERSION, reliabilityVersion: radarPayload.reliability.version,
       reliability: r.reliability, reliabilityMax: r.reliabilityMax, reliabilityComplete: r.reliabilityComplete, components: json(r.components), metrics: json(r.metrics), checks: json(r.checks),
       cohorts: json(r.cohorts), levels: json(r.levels), failure: json(r.failure), excursion: json(r.excursion), exits: json(r.exits), audit: json(r.audit), period: json(r.period),
     })) });

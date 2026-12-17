@@ -66,12 +66,16 @@ import * as trackedTradeRepository from "../repositories/trackedTrade.repository
 import { scoreOpportunity } from "./scoring.service.js";
 import { applyScoreMode, scoreStatus, statusCutoffs } from "./optionsScoreMode.js";
 import { candidateBreaches, stressFromScenarios, viewPositionFromTrade } from "./portfolioView.js";
-import { optionsValidation, validationHold, validationLabel } from "./validationGate.js";
+import { optionsValidation, validationGateMode, validationHold, validationLabel } from "./validationGate.js";
+import { TODAY_NOTE, TODAY_QUOTE_MAX_AGE_MS, optionTodayKey, optionTodayLegs, todayCheck } from "./todayGate.js";
+import { getCurrentTick, isTickStale } from "./market.service.js";
 import { OPEN_STATUSES } from "../repositories/trackedTrade.repository.js";
 import { predict } from "./predictionEngine.service.js";
 import { buildAdvice } from "./advice.service.js";
 import { STRATEGY_CATALOG, STRATEGY_LABELS, isShortVolatility, poorlyBounded, strategyBias } from "./strategyCatalog.js";
-import { getVerdictFor, horizonForTraderType, provenStrategiesFor, scopeOf } from "./strategyEvidence.service.js";
+import { getRealEvidenceFor, getVerdictFor, horizonForTraderType, provenStrategiesFor, scopeOf } from "./strategyEvidence.service.js";
+import { parseStrategyPolicy, policyBlock } from "./optionsEvidencePolicy.js";
+import { bestFitFor, playbookFor } from "./strategyPlaybook.js";
 import { istTimeOn } from "./planClock.js";
 import { TRADER_RULES, traderExpiryBlockReason, traderStrategyBlockReason } from "./traderProfile.js";
 import { firstExpiryOf, holdingBlockReason, holdingHorizon, holdingOutlook } from "./holdingOutlook.js";
@@ -721,6 +725,16 @@ export async function findOpportunity(
         if (strategy in STRATEGY_CATALOG && !rawStrategies.includes(strategy as StrategyType)) rawStrategies.push(strategy as StrategyType);
       }
     }
+    // VALIDATION_GATE=TODAY: a plain CE (up) and PE (down) buy is always tried as well; every live check below still
+    // applies, so the one against the market's direction drops out there.
+    if (validationGateMode() === "TODAY" && !marketState.blocked && marketState.state !== "EVENT_MODE") {
+      for (const strategy of ["LONG_CALL", "LONG_PUT"] as StrategyType[]) if (!rawStrategies.includes(strategy)) rawStrategies.push(strategy);
+    }
+    // OPTIONS_PLAYBOOK=ON: what fits this trade type and trend is tried too, through every gate below.
+    const playbook = await playbookFor(underlyingSymbol, user?.traderType, now.getTime());
+    if (!marketState.blocked && marketState.state !== "EVENT_MODE") {
+      for (const rule of playbook) if (!rawStrategies.includes(rule.strategy)) rawStrategies.push(rule.strategy);
+    }
     if (rawStrategies.length === 0) {
       const none = candidateSet.none ?? { code: "NO_STRATEGY_PASSES" as const, reason: "No strategy family fits this market state" };
       return result([], `${underlyingSymbol} is ${regimeLabel(marketState.state)} - ${none.reason}.`, none.code);
@@ -729,6 +743,12 @@ export async function findOpportunity(
     const enabledSet = new Set(config.enabledStrategies);
     for (const strategy of rawStrategies.filter((s) => !enabledSet.has(s))) {
       reject(strategy, "Disabled in admin strategy configuration", "STRATEGY_DISABLED");
+    }
+    // Options v2 (OPTIONS_STRATEGY_POLICY=ENFORCE, OFF by default): real-price losers are research only, not offered.
+    const strategyPolicy = parseStrategyPolicy(env.optionsV2?.strategyPolicy);
+    for (const strategy of rawStrategies.filter((s) => enabledSet.has(s) && policyBlock(s, strategyPolicy))) {
+      reject(strategy, policyBlock(strategy, strategyPolicy)!, "STRATEGY_DISABLED");
+      enabledSet.delete(strategy);
     }
     const strategies = rawStrategies.filter((s) => enabledSet.has(s));
     if (strategies.length === 0) {
@@ -1134,9 +1154,26 @@ export async function findOpportunity(
       if (structure.state.startsWith("BREAKOUT_WARNING") && lean === "NEUTRAL") heldBack.push(`Range conditions weakening - wait for breakout confirmation (${structure.detail})`);
       // V2.3 central validation engine: every opportunity carries its strategy's trading status; under
       // VALIDATION_GATE=ENFORCE an unvalidated strategy is held at WATCH (STRATEGY_NOT_VALIDATED).
-      const validation = optionsValidation({ strategy, verdict: await getVerdictFor(strategy, scopeOf(underlyingSymbol), horizonForTraderType(traderType)), now: now.getTime() });
+      const validation = optionsValidation({
+        strategy,
+        verdict: await getVerdictFor(strategy, scopeOf(underlyingSymbol), horizonForTraderType(traderType)),
+        now: now.getTime(),
+        researchOnly: policyBlock(strategy, parseStrategyPolicy(env.optionsV2?.strategyPolicy)),
+        real: await getRealEvidenceFor(strategy, scopeOf(underlyingSymbol), horizonForTraderType(traderType)).catch(() => null),
+      });
       const validationHeld = validationHold(validation);
       if (validationHeld) heldBack.push(validationHeld);
+      // VALIDATION_GATE=TODAY: once every live check passes the setup is followed on paper, and is READY only while
+      // it is in profit after charges today.
+      let todayNote: string | null = null;
+      if (validationGateMode() === "TODAY" && status === "READY" && heldBack.length === 0) {
+        const today = todayCheck(optionTodayKey(underlyingSymbol, strategy), optionTodayLegs(legs), (key) => {
+          const tick = getCurrentTick(key);
+          return tick && !isTickStale(tick, TODAY_QUOTE_MAX_AGE_MS) ? tick : null;
+        }, now.getTime());
+        if (today.ok) todayNote = `Today: ${today.detail}. ${TODAY_NOTE}.`;
+        else heldBack.push(`TODAY_NOT_IN_PROFIT: ${today.detail}`);
+      }
       if (status === "READY" && heldBack.length) status = "WATCH";
 
       const invalidationLevels = invalidationLevelsFor(strategy, legs, payoff, supportResistance, prediction);
@@ -1183,7 +1220,7 @@ export async function findOpportunity(
       opportunities.push({
         strategy,
         legs,
-        reason: explainStrategy(strategy, underlyingSymbol, regime, payoff, prediction, marketState),
+        reason: `${todayNote ? `${todayNote} ` : ""}${explainStrategy(strategy, underlyingSymbol, regime, payoff, prediction, marketState)}`,
         payoff,
         eventRisk: picked.eventRisk,
         status,
@@ -1210,6 +1247,8 @@ export async function findOpportunity(
         expectedEdge,
         validUntil,
         ...scored,
+        ...(todayNote ? { todayNote } : {}),
+        ...(playbook.length ? { bestFit: bestFitFor(playbook, strategy, String(picked.expiry).slice(0, 10)) } : {}),
         ...(validationLabel(validation) ? { validation: validationLabel(validation)! } : {}),
       });
     }

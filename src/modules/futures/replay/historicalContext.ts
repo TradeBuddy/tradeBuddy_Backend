@@ -44,6 +44,8 @@ export function futuresContextAt(input: {
   riskFreeRate: number;
   dividendYield: number;
   observationWindow?: number;
+  /** Minutes per observation (1 = one-minute candles; 5 = five-minute candles) - picks the OI-change thresholds. */
+  stepMinutes?: number;
   /** A minute older than this (ms) before t = no current futures price -> null context. */
   maxStalenessMs?: number;
   sector: Features["sector"];
@@ -61,7 +63,7 @@ export function futuresContextAt(input: {
   const n = input.observationWindow ?? 15;
   const obs: Array<{ time: number; price: number; oi: number | null }> = [];
   for (let j = k; j >= 0 && obs.length < n && istDay(minutes[j].time) === today; j--) obs.unshift({ time: minutes[j].time, price: minutes[j].close, oi: minutes[j].oi });
-  const intra = readOIBuildup(obs, thresholdsForStep(1));
+  const intra = readOIBuildup(obs, thresholdsForStep(input.stepMinutes ?? 1));
   const years = (input.expiryAt - t) / (365 * 86_400_000);
   const fair = fairValue(input.spotAt, input.riskFreeRate, input.segment === "STOCK" ? input.dividendYield : 0, years > 0 ? years : null);
   return {

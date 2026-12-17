@@ -16,7 +16,7 @@ import { env } from "../src/config/env.js";
 import { getHistoricalCandles, getIntradayCandles } from "../src/integrations/upstox/upstox.client.js";
 import { mapCandleTuple } from "../src/integrations/upstox/upstox.mapper.js";
 import * as candleRepo from "../src/repositories/candle.repository.js";
-import { getAccessToken } from "../src/services/connection.service.js";
+import { marketDataToken } from "../src/services/marketDataStore/derivativeHistory.service.js";
 import { listContracts } from "../src/modules/futures/services/futuresContracts.service.js";
 
 const DAY = 86_400_000, IST = 19_800_000;
@@ -26,9 +26,9 @@ const DATE = process.env.DATE ?? today;
 const isToday = DATE === today;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const conn = await prisma.brokerConnection.findFirst({ where: { broker: "UPSTOX", status: "CONNECTED" }, orderBy: { lastTokenUpdatedAt: "desc" } });
-if (!conn) throw new Error("No connected Upstox account - log in to Upstox in the app first.");
-const token = await getAccessToken(conn.userId);
+// The central admin Upstox account that feeds every user (per-user logins are no longer used).
+const token = await marketDataToken();
+if (!token) throw new Error("No connected central Upstox account - log in from the admin panel first.");
 
 let requests = 0, rateLimited = 0;
 /** Paced (~1 request/second) with back-off; Upstox rate-limits bursts with HTTP 429. */

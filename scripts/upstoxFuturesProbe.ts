@@ -15,6 +15,7 @@ import path from "node:path";
 import { prisma } from "../src/config/database.js";
 import { env } from "../src/config/env.js";
 import { getAccessToken } from "../src/services/connection.service.js";
+import { pickActiveAccount } from "../src/services/centralAccounts.service.js";
 
 const V2 = env.upstox.apiBaseUrl;
 const V3 = env.upstox.v3ApiBaseUrl;
@@ -25,8 +26,10 @@ mkdirSync(out, { recursive: true });
 const conn = process.env.CONNECTION_USER_ID
   ? await prisma.brokerConnection.findFirst({ where: { userId: process.env.CONNECTION_USER_ID, broker: "UPSTOX" } })
   : await prisma.brokerConnection.findFirst({ where: { broker: "UPSTOX", status: "CONNECTED" }, orderBy: { lastTokenUpdatedAt: "desc" } });
-if (!conn) throw new Error("No Upstox connection in this database");
-const token = await getAccessToken(conn.userId);
+// No per-user connection: fall back to the central admin account that feeds all users (centralAccounts.service).
+const central = conn ? null : await pickActiveAccount();
+if (!conn && !central?.accessToken) throw new Error("No Upstox connection or usable central account in this database");
+const token = conn ? await getAccessToken(conn.userId) : central!.accessToken!;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Probe { id: string; what: string; url: string; status: number | null; ms: number; ok: boolean; result: string; detail?: unknown; rateHeaders?: Record<string, string> }
@@ -112,7 +115,7 @@ for (const sym of ["NIFTY", "RELIANCE", "SENSEX"]) {
 await get("v3:nifty:2022", "V3 1-minute NIFTY 50 spot, first week of Jan 2022", `${V3}/historical-candle/${enc("NSE_INDEX|Nifty 50")}/minutes/1/2022-01-07/2022-01-03`, candleSummary);
 await get("v3:vix:day", "V3 daily India VIX from Jan 2022", `${V3}/historical-candle/${enc("NSE_INDEX|India VIX")}/days/1/${today}/2022-01-01`, candleSummary);
 
-const report = { generatedAt: new Date().toISOString(), connection: { status: conn.status, lastTokenUpdatedAt: conn.lastTokenUpdatedAt }, v2: V2, v3: V3, expiries, probes };
+const report = { generatedAt: new Date().toISOString(), connection: conn ? { status: conn.status, lastTokenUpdatedAt: conn.lastTokenUpdatedAt } : { central: true, slot: central?.slot ?? null }, v2: V2, v3: V3, expiries, probes };
 writeFileSync(path.join(out, "probe.json"), JSON.stringify(report, null, 1));
 for (const p of probes) console.log(`${p.ok ? "OK  " : "FAIL"} ${String(p.status ?? "-").padEnd(4)} ${String(p.ms).padStart(5)}ms  ${p.what}  ->  ${p.result}`);
 console.log(`written ${out}`);

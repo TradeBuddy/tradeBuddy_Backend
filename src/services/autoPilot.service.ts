@@ -15,7 +15,8 @@ import * as watchlistService from "./watchlist.service.js";
 import * as radarService from "./radar.service.js";
 import { getSafeModePolicy } from "./safeMode.service.js";
 import { lockOpportunity, exitTrade } from "./trackedTrade.service.js";
-import { getProvenStrategies, getVerdictFor, horizonForTraderType, scopeOf, type ProvenStrategies } from "./strategyEvidence.service.js";
+import { getProvenStrategies, getVerdictFor, horizonForTraderType, scopeOf, type ProvenStrategies, getRealEvidenceFor } from "./strategyEvidence.service.js";
+import { parseStrategyPolicy, policyBlock } from "./optionsEvidencePolicy.js";
 import { STRATEGY_CATALOG, STRATEGY_LABELS, strategyBias } from "./strategyCatalog.js";
 import { liveBarStore } from "./intradayBars.service.js";
 import { mergeLiveBars } from "./timeframeSignal.service.js";
@@ -1233,13 +1234,20 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
   // V2.3 central validation engine on auto-pilot entries: radar buys by their options verdict, paper experiments by their
   // own evidence. VALIDATION_GATE=ENFORCE blocks any entry whose strategy is not VALIDATED + APPROVED; LABEL only logs.
   const validationBlock = async (source: string, symbol: string, kind: "STRATEGY" | "EXPERIMENT"): Promise<string | null> => {
-    if (validationGateMode() !== "ENFORCE") return null;
+    // TODAY only relaxes what the radar shows: auto-pilot stays as strict as under ENFORCE.
+    if (validationGateMode() !== "ENFORCE" && validationGateMode() !== "TODAY") return null;
     const v = kind === "STRATEGY"
-      ? optionsValidation({ strategy: source, verdict: await getVerdictFor(source, scopeOf(symbol), horizonForTraderType(user.traderType)), now })
+      ? optionsValidation({
+          strategy: source,
+          verdict: await getVerdictFor(source, scopeOf(symbol), horizonForTraderType(user.traderType)),
+          now,
+          researchOnly: policyBlock(source, parseStrategyPolicy(env.optionsV2?.strategyPolicy)),
+          real: await getRealEvidenceFor(source, scopeOf(symbol), horizonForTraderType(user.traderType)).catch(() => null),
+        })
       : experimentValidation({ source, lifecycleState: ctx.breakers?.lifecycles.get(strategyKeyOf(source))?.state ?? null, now });
     // V2.4: a radar buy is an ACTIONABLE use; an auto-pilot experiment is EXPERIMENTAL_PAPER (paper, 1 lot, labelled).
     if (usageAllowed(v, kind === "STRATEGY" ? "ACTIONABLE" : "EXPERIMENTAL_PAPER")) return null;
-    return validationHold(v);
+    return validationHold(v, "ENFORCE");
   };
   // V2.3 AP-01/08: an entry a SUSPENDED (or under-recovery) strategy would have taken is logged once as a hidden
   // SHADOW_PAPER row and followed with the strategy's own exits at live prices - fresh evidence without user P&L.

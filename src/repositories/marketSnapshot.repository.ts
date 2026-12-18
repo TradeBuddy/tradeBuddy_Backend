@@ -2,6 +2,7 @@ import type { MarketSnapshot } from "@prisma/client";
 import { prisma } from "../config/database.js";
 import { logger } from "../utils/logger.js";
 import { DatabaseError } from "../utils/errors.js";
+import { tableStats } from "../utils/tableSize.js";
 import type { MarketTick } from "../models/market.model.js";
 
 // Raw SQL and time zones: "capturedAt" is `timestamp without time zone` holding UTC (how Prisma writes it), but a
@@ -175,27 +176,20 @@ export async function findLatestByInstrumentIds(
     // 7s+ here) just to keep one each, which stalled /market and the option
     // chain whenever an instrument had no live tick yet. One index probe per
     // instrument (LATERAL + LIMIT 1 on the (instrumentId, capturedAt DESC)
-    // index) picks the latest row's id in milliseconds; the rows themselves
-    // are then loaded by primary key so callers still get typed model rows.
-    const latest = await prisma.$queryRaw<Array<{ id: string }>>`
-      SELECT s."id"
+    // index) returns the whole latest row in milliseconds. The columns keep
+    // their Prisma names and types (Decimal, bigint, Date), so the rows are
+    // model rows. No second lookup by "id": on TimescaleDB it has no index.
+    const snapshots = await prisma.$queryRaw<MarketSnapshot[]>`
+      SELECT s.*
       FROM unnest(${instrumentIds}::text[]) AS i("instrumentId")
       CROSS JOIN LATERAL (
-        SELECT m."id"
+        SELECT m.*
         FROM "MarketSnapshot" m
         WHERE m."instrumentId" = i."instrumentId"
         ORDER BY m."capturedAt" DESC
         LIMIT 1
       ) s
     `;
-
-    if (latest.length === 0) {
-      return new Map();
-    }
-
-    const snapshots = await prisma.marketSnapshot.findMany({
-      where: { id: { in: latest.map((row) => row.id) } },
-    });
 
     return new Map(snapshots.map((snapshot) => [snapshot.instrumentId, snapshot]));
   } catch (error) {
@@ -404,8 +398,7 @@ export async function findOldestAnyCapturedAt(instrumentIds: string[]): Promise<
 
 /** Table plus indexes, bytes. */
 export async function tableSizeBytes(): Promise<number> {
-  const rows = await prisma.$queryRaw<Array<{ bytes: bigint }>>`SELECT pg_total_relation_size('"MarketSnapshot"'::regclass) AS bytes`;
-  return Number(rows[0]?.bytes ?? 0);
+  return (await tableStats("MarketSnapshot")).bytes;
 }
 
 /**

@@ -1,4 +1,5 @@
 import { logger } from "../utils/logger.js";
+import { onePerTrade } from "../utils/onePerTrade.js";
 import * as snapshotRepository from "../repositories/opportunitySnapshot.repository.js";
 import type { HealthSnapshotRow } from "../repositories/opportunitySnapshot.repository.js";
 
@@ -163,7 +164,7 @@ export async function getModelHealth(force = false): Promise<ModelHealthDto> {
   refreshing ??= snapshotRepository
     .findClosedForHealth()
     .then((rows) => {
-      const health = computeModelHealth(rows);
+      const health = computeModelHealth(onePerTrade(rows));
       cached = { health, at: Date.now() };
       return health;
     })

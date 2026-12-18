@@ -253,8 +253,15 @@ export async function getIntradayCandles(
 
     return response.data;
   } catch (error) {
-    logger.error({ error, instrumentKey, unit, interval }, "Upstox intraday candle fetch failed");
-    throw new ExternalServiceError("Failed to fetch intraday candles from Upstox");
+    const status = axios.isAxiosError(error) ? error.response?.status ?? null : null;
+    const reason = upstoxReason(error);
+    logger.error({ status, reason, instrumentKey, unit, interval }, "Upstox intraday candle fetch failed");
+    throw new UpstoxHistoryError(
+      status === 429 ? "Upstox rate limit - retry later" : "Failed to fetch intraday candles from Upstox",
+      status,
+      status === 429 ? retryAfterMs(error) : null,
+      reason
+    );
   }
 }
 

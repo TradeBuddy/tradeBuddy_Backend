@@ -9,6 +9,7 @@ import * as candleRepository from "../repositories/candle.repository.js";
 import { DEFAULT_TIMEFRAME_PROFILES, TIMEFRAME_LOOKBACK_DAYS, type Timeframe } from "./traderProfile.js";
 import { MIN_ANALYSIS_BARS } from "./timeframeAnalysis.js";
 import { checkCandles } from "./dataQuality.js";
+import { istDateKey } from "../utils/marketHours.js";
 
 export interface CandleSyncResult {
   instrumentKey: string;
@@ -22,6 +23,16 @@ export interface CandleSyncResult {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/** One pair per second in the periodic round. */
+const INCREMENTAL_PAUSE_MS = 1000;
+let incrementalRunning = false;
+/** Day on which each pair had its complete download after the close. */
+const finalSync = new Map<string, string>();
+
+/** Day on which each instrument + interval last had its finished days downloaded. The day turns at 06:00 IST, when yesterday is certainly available. */
+const historyFetched = new Map<string, string>();
+const historyDayKey = (now: Date) => istDateKey(new Date(now.getTime() - 6 * 3_600_000));
 
 /** Rate-limit handling for history requests: retries per chunk, and the longest single wait honoured. */
 export const RATE_LIMIT_RETRIES = 4;
@@ -82,9 +93,9 @@ export function buildDateChunks(
  * Backfills or incrementally updates stored candles for one
  * instrument+interval. Safe to call repeatedly: if no candles are stored
  * yet it runs a chunked, rate-limited backfill; if some are already
- * stored it only fetches from the latest stored candle onward. Duplicate
- * protection is handled at the repository layer (createMany +
- * skipDuplicates), so overlapping ranges are harmless.
+ * stored it only fetches from the latest stored candle onward. The
+ * repository layer skips duplicates and corrects candles that were saved
+ * while still forming, so overlapping ranges are harmless.
  *
  * `maxLookbackDays`, when given, caps how far back a *fresh* backfill
  * goes (still never more than historicalYears) - the on-demand lazy sync
@@ -136,8 +147,13 @@ export async function syncHistoricalCandles(
         return cappedStart > fullHistoryStart ? cappedStart : fullHistoryStart;
       })();
 
+  // Finished days only need downloading once a day: after that, only today's candles change (fetched further down).
+  const historyKey = `${instrument.id}|${interval}`;
+  const historyDay = historyDayKey(today);
+  const historyDone = !options && latest !== null && historyFetched.get(historyKey) === historyDay;
+
   const rangeEnd = options?.toDate && options.toDate < today ? options.toDate : today;
-  const chunks = buildDateChunks(rangeStart, rangeEnd, config.chunkDays);
+  const chunks = historyDone ? [] : buildDateChunks(rangeStart, rangeEnd, config.chunkDays);
 
   let chunksFetched = 0;
   let chunksFailed = 0;
@@ -194,14 +210,13 @@ export async function syncHistoricalCandles(
     }
   }
 
+  if (!options && chunksFailed === 0) historyFetched.set(historyKey, historyDay);
+
   // Today's still-forming candles only when the range reaches today (a backfill of an older gap doesn't need them).
   if (config.supportsIntraday && rangeEnd === today) {
     try {
-      const intraday = await upstoxClient.getIntradayCandles(
-        instrument.instrumentKey,
-        config.unit,
-        config.value,
-        accessToken
+      const intraday = await fetchWithRateLimit(() =>
+        upstoxClient.getIntradayCandles(instrument.instrumentKey, config.unit, config.value, accessToken)
       );
 
       const candles = (intraday.data?.candles ?? []).map(mapCandleTuple);
@@ -210,6 +225,7 @@ export async function syncHistoricalCandles(
         candlesStored += await candleRepository.upsertMany(instrument.id, interval, candles);
       }
     } catch (error) {
+      chunksFailed += 1;
       logger.error({ error, instrumentKey, interval }, "Intraday candle sync failed");
     }
   }
@@ -229,28 +245,53 @@ export async function syncHistoricalCandles(
  * synced - that only happens via an explicit `syncHistoricalCandles` call
  * (the CLI script), not automatically. Intended for a periodic background
  * job to keep already-tracked candles current.
+ *
+ * Upstox allows about 2,000 requests per 30 minutes and then blocks every candle download for minutes (17 Dec 2026:
+ * 1,382 pairs, two requests each, in overlapping rounds - today's candles stopped at 14:15). So: one round at a time,
+ * one pair per second, indices and stocks before futures. Options are left out - derivativeHistory.service.ts downloads
+ * the live ones after each close, and signals build their minute bars from live prices.
  */
-export async function runIncrementalSyncForTrackedCandles(accessToken: string): Promise<void> {
-  const pairs = await candleRepository.findDistinctSyncedPairs();
+export async function runIncrementalSyncForTrackedCandles(accessToken: string, pauseMs = INCREMENTAL_PAUSE_MS): Promise<void> {
+  if (incrementalRunning) return;
+  incrementalRunning = true;
+  try {
+    await syncTrackedPairs(accessToken, pauseMs);
+  } finally {
+    incrementalRunning = false;
+  }
+}
 
-  for (const pair of pairs) {
-    if (!isCandleInterval(pair.interval)) {
-      continue;
-    }
+async function syncTrackedPairs(accessToken: string, pauseMs: number): Promise<void> {
+  const today = istDateKey(new Date());
+  const instruments = new Map<string, Awaited<ReturnType<typeof instrumentRepository.findById>>>();
+  const spot: Array<{ instrumentId: string; interval: string }> = [];
+  const futures: typeof spot = [];
+  for (const pair of await candleRepository.findDistinctSyncedPairs()) {
+    if (!isCandleInterval(pair.interval)) continue;
+    if (!instruments.has(pair.instrumentId)) instruments.set(pair.instrumentId, await instrumentRepository.findById(pair.instrumentId));
+    const instrument = instruments.get(pair.instrumentId);
+    if (!instrument?.isActive || instrument.instrumentType === "OPTION") continue;
+    if (instrument.expiry && istDateKey(instrument.expiry) < today) continue;
+    (instrument.instrumentType === "FUTURE" ? futures : spot).push(pair);
+  }
 
-    const instrument = await instrumentRepository.findById(pair.instrumentId);
-    if (!instrument) {
-      continue;
-    }
-
+  for (const pair of [...spot, ...futures]) {
+    const instrument = instruments.get(pair.instrumentId)!;
+    // From 16:15 IST the day's candles are final: one complete download is enough until the next day.
+    const key = `${pair.instrumentId}|${pair.interval}`;
+    const day = istDateKey(new Date());
+    const dayFinal = Date.now() >= Date.parse(`${day}T16:15:00+05:30`);
+    if (dayFinal && finalSync.get(key) === day) continue;
     try {
-      await syncHistoricalCandles(instrument.instrumentKey, pair.interval, accessToken);
+      const result = await syncHistoricalCandles(instrument.instrumentKey, pair.interval, accessToken);
+      if (dayFinal && result.chunksFailed === 0) finalSync.set(key, day);
     } catch (error) {
       logger.error(
         { error, instrumentKey: instrument.instrumentKey, interval: pair.interval },
         "Periodic candle sync failed for instrument"
       );
     }
+    await sleep(pauseMs);
   }
 }
 
@@ -292,6 +333,8 @@ let historyCheckRunning = false;
 /** Test hook. */
 export function resetRequiredHistoryState(): void {
   lastAttempt.clear();
+  historyFetched.clear();
+  finalSync.clear();
   historyCheckRunning = false;
 }
 

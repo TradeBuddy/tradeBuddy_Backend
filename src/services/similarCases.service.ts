@@ -1,3 +1,4 @@
+import { onePerTrade } from "../utils/onePerTrade.js";
 import { logger } from "../utils/logger.js";
 import * as snapshotRepository from "../repositories/opportunitySnapshot.repository.js";
 import type { SimilaritySnapshotRow } from "../repositories/opportunitySnapshot.repository.js";
@@ -46,23 +47,12 @@ export function caseDistance(query: CaseQuery, row: SimilaritySnapshotRow): numb
   );
 }
 
-/**
- * Legacy data re-recorded the same setup every few seconds. One setup =
- * one prediction version, or (for pre-lifecycle rows) one underlying +
- * expiry + generation day.
- */
-function setupKey(row: SimilaritySnapshotRow): string {
-  return row.predictionKey
-    ? `${row.predictionKey}#${row.version}`
-    : `${row.underlyingSymbol}|${row.expiry.toISOString().slice(0, 10)}|${row.generatedAt.toISOString().slice(0, 10)}`;
-}
-
 const round = (value: number, digits = 3) => Math.round(value * 10 ** digits) / 10 ** digits;
 
 /** Pure: nearest settled cases -> outcome statistics. */
 export function summarizeSimilarCases(query: CaseQuery, rows: SimilaritySnapshotRow[]): SimilarCasesDto {
-  const unique = [...new Map(rows.map((row) => [setupKey(row), row])).values()];
-  const nearest = unique
+  // Each past trade is one piece of evidence, however many versions of it were stored.
+  const nearest = onePerTrade(rows)
     .map((row) => ({ row, distance: caseDistance(query, row) }))
     .filter((item) => item.distance <= MAX_DISTANCE)
     .sort((a, b) => a.distance - b.distance)

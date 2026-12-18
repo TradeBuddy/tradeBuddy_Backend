@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
+import { tableStats } from "../../utils/tableSize.js";
 import { prisma } from "../../config/database.js";
 import { env } from "../../config/env.js";
 import { logger } from "../../utils/logger.js";
@@ -68,11 +69,7 @@ export async function storageUsage(): Promise<{ fileGb: number; usedGb: number; 
   return { fileGb: round(size / GB), usedGb: round((size - reusable) / GB), freeDiskGb: free === null ? null : round(free / GB) };
 }
 
-async function candleTableBytes(): Promise<{ bytes: number; rows: number }> {
-  const [row] = await prisma.$queryRaw<Array<{ bytes: bigint; rows: bigint }>>`
-    SELECT pg_total_relation_size('"Candle"') AS bytes, GREATEST(reltuples, 0)::bigint AS rows FROM pg_class WHERE oid = '"Candle"'::regclass`;
-  return { bytes: Number(row.bytes), rows: Number(row.rows) };
-}
+const candleTableBytes = () => tableStats("Candle");
 
 export async function freeDiskBytes(path = "."): Promise<number | null> {
   try {

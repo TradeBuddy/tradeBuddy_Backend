@@ -46,6 +46,22 @@ export function isCandleInterval(value: string): value is CandleInterval {
   return Object.prototype.hasOwnProperty.call(CANDLE_INTERVALS, value);
 }
 
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+
+/** Upstox can still revise a bar just after it closes, so it counts as final only this long after its end. */
+const SETTLE_GRACE_MS = 2 * MINUTE_MS;
+
+/**
+ * When a candle starting at `start` is certainly final. Never too early, sometimes late: a day counts as 24 hours, a
+ * month as 31 days, and the short last hourly bar (15:15-15:30 IST) as a full hour.
+ */
+export function candleFinalAt(interval: string, start: Date): Date {
+  const { unit, value } = isCandleInterval(interval) ? CANDLE_INTERVALS[interval] : { unit: "days" as const, value: "1" };
+  const unitMs = { minutes: MINUTE_MS, hours: 60 * MINUTE_MS, days: DAY_MS, weeks: 7 * DAY_MS, months: 31 * DAY_MS }[unit];
+  return new Date(start.getTime() + unitMs * Number(value) + SETTLE_GRACE_MS);
+}
+
 /** Accepts canonical interval names, plus a bare number as shorthand for "{n}minute" (e.g. "5" -> "5minute"). */
 export function normalizeCandleInterval(raw: string): CandleInterval | null {
   if (isCandleInterval(raw)) {

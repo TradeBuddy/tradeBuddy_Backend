@@ -1,14 +1,58 @@
-import type { Candle } from "@prisma/client";
+import { Prisma, type Candle } from "@prisma/client";
 import { prisma } from "../config/database.js";
+import { candleFinalAt } from "../constants/candleIntervals.js";
 import { logger } from "../utils/logger.js";
 import { DatabaseError } from "../utils/errors.js";
 import type { NormalizedCandle } from "../integrations/upstox/upstox.mapper.js";
 
 /**
- * Inserts new candles, silently skipping any that already exist for
- * (instrumentId, interval, timestamp) - the safe-to-run-more-than-once
- * duplicate protection the sync service relies on, done in one round trip
- * instead of one upsert per candle.
+ * Brings stored candles that were saved while still forming up to the values given here. Rows last written after their
+ * candle was final are never touched: Upstox restates old prices after a split or bonus, and rewriting only the
+ * refetched part of a series would mix two price bases. Returns how many rows changed.
+ */
+async function correctFormingCandles(instrumentId: string, interval: string, candles: NormalizedCandle[]): Promise<number> {
+  // One JSON parameter, not number arrays: Prisma types an array by its first element, so prices like [100, 100.5] are
+  // rejected. Times go in as epoch milliseconds: a Date parameter would be compared in the session time zone (see
+  // marketSnapshot.repository.ts).
+  const rows = candles.map((c) => ({
+    ts: c.timestamp.getTime(), final_at: candleFinalAt(interval, c.timestamp).getTime(),
+    open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume, oi: c.openInterest,
+  }));
+  const incoming = (list: typeof rows) => Prisma.sql`(
+      SELECT to_timestamp(ts / 1000.0) AT TIME ZONE 'UTC' AS ts, to_timestamp(final_at / 1000.0) AT TIME ZONE 'UTC' AS final_at,
+        open, high, low, close, volume::bigint AS volume, oi::bigint AS oi
+      FROM jsonb_to_recordset(${JSON.stringify(list)}::jsonb) AS t(
+        ts float8, final_at float8, open numeric(12,2), high numeric(12,2), low numeric(12,2), close numeric(12,2), volume numeric, oi numeric)
+    ) v`;
+  // The time range is written out as literals: without it TimescaleDB unpacks every compressed chunk of this instrument.
+  const literal = (ms: number) => Prisma.raw(`TIMESTAMP '${new Date(ms).toISOString().slice(0, 23).replace("T", " ")}'`);
+  const match = (list: typeof rows) => {
+    const times = list.map((row) => row.ts);
+    return Prisma.sql`c."instrumentId" = ${instrumentId} AND c.interval = ${interval} AND c.timestamp = v.ts
+      AND c.timestamp >= ${literal(times.reduce((x, y) => Math.min(x, y)))} AND c.timestamp <= ${literal(times.reduce((x, y) => Math.max(x, y)))}
+      AND c."updatedAt" < v.final_at
+      -- A final candle is rewritten once even when nothing changed, so its "updatedAt" shows it was confirmed after the close.
+      AND (to_timestamp(${String(Date.now())}::float8 / 1000.0) AT TIME ZONE 'UTC' >= v.final_at
+        OR (c.open, c.high, c.low, c.close, c.volume, c."openInterest") IS DISTINCT FROM (v.open, v.high, v.low, v.close, v.volume, v.oi))`;
+  };
+  // Looked up first (reading does not unpack anything): most saves have nothing to correct.
+  const found = await prisma.$queryRaw<Array<{ ts: number }>>`
+    SELECT (extract(epoch FROM v.ts) * 1000)::float8 AS ts FROM "Candle" c, ${incoming(rows)} WHERE ${match(rows)}`;
+  if (!found.length) return 0;
+  const wanted = new Set(found.map((row) => Number(row.ts)));
+  const stale = rows.filter((row) => wanted.has(row.ts));
+  return prisma.$executeRaw`
+    UPDATE "Candle" c
+    SET open = v.open, high = v.high, low = v.low, close = v.close, volume = v.volume, "openInterest" = v.oi,
+        "updatedAt" = (now() AT TIME ZONE 'UTC')
+    FROM ${incoming(stale)}
+    WHERE ${match(stale)}`;
+}
+
+/**
+ * Stores candles, safe to run more than once: new ones are inserted, ones already stored are left alone - except a
+ * candle that was saved while still forming, which is corrected (a running bar is stored on every sync, and its final
+ * values only arrive on a later one). Returns how many rows were inserted or corrected.
  */
 export async function upsertMany(
   instrumentId: string,
@@ -35,7 +79,9 @@ export async function upsertMany(
       skipDuplicates: true,
     });
 
-    return result.count;
+    // Everything was new: nothing stored earlier to correct.
+    if (result.count === candles.length) return result.count;
+    return result.count + (await correctFormingCandles(instrumentId, interval, candles));
   } catch (error) {
     logger.error(
       { error, instrumentId, interval, count: candles.length },
@@ -90,10 +136,9 @@ export async function findDistinctSyncedPairs(): Promise<
   Array<{ instrumentId: string; interval: string }>
 > {
   try {
-    return await prisma.candle.findMany({
-      distinct: ["instrumentId", "interval"],
-      select: { instrumentId: true, interval: true },
-    });
+    // groupBy runs in the database; findMany({ distinct }) fetched every candle row and de-duplicated here (minutes).
+    const rows = await prisma.candle.groupBy({ by: ["instrumentId", "interval"] });
+    return rows.map(({ instrumentId, interval }) => ({ instrumentId, interval }));
   } catch (error) {
     logger.error({ error }, "Failed to list synced candle instrument/interval pairs");
     throw new DatabaseError("Failed to fetch candle sync state");

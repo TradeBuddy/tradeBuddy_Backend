@@ -243,6 +243,9 @@ export async function findPendingForEvaluation(limit = 50, now = new Date(), aft
 }
 
 export const HEALTH_SNAPSHOT_SELECT = {
+  underlyingSymbol: true,
+  expiry: true,
+  generatedAt: true,
   strategy: true,
   regimeCondition: true,
   outcomeStatus: true,

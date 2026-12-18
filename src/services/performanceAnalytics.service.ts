@@ -1,6 +1,7 @@
 import { logger } from "../utils/logger.js";
 import { BadRequestError, NotFoundError } from "../utils/errors.js";
 import { istDateKey } from "../utils/marketHours.js";
+import { onePerTrade } from "../utils/onePerTrade.js";
 import type { MetricGroupDto, PerformanceMetricsDto, OpportunitySnapshotDto } from "../models/opportunitySnapshot.model.js";
 import type { StrategyLegDto, StrategyType } from "../models/strategy.model.js";
 import * as snapshotRepository from "../repositories/opportunitySnapshot.repository.js";
@@ -47,12 +48,15 @@ export function mapSnapshotToDto(raw: OpportunitySnapshot): OpportunitySnapshotD
   };
 }
 
-function calculateGroupMetrics(category: string, items: PerformanceSnapshotRow[]): MetricGroupDto {
+const isSettled = (row: PerformanceSnapshotRow) => row.outcomeStatus === "WIN" || row.outcomeStatus === "LOSS" || row.outcomeStatus === "EXPIRED";
+
+/** `trades`: the settled rows that count, one per trade - picked over all rows, so the groups add up to the overall figures. */
+function calculateGroupMetrics(category: string, items: PerformanceSnapshotRow[], trades: Set<PerformanceSnapshotRow>): MetricGroupDto {
   const totalSetups = items.length;
   const readySetups = items.filter((item) => item.status === "READY").length;
-  const closedItems = items.filter((item) => item.outcomeStatus === "WIN" || item.outcomeStatus === "LOSS" || item.outcomeStatus === "EXPIRED");
-  const wins = items.filter((item) => item.outcomeStatus === "WIN").length;
-  const losses = items.filter((item) => item.outcomeStatus === "LOSS").length;
+  const closedItems = items.filter((item) => trades.has(item));
+  const wins = closedItems.filter((item) => item.outcomeStatus === "WIN").length;
+  const losses = closedItems.filter((item) => item.outcomeStatus === "LOSS").length;
   const closedTrades = closedItems.length;
 
   const winRatePercent = closedTrades > 0 ? round2((wins / closedTrades) * 100) : 0;
@@ -100,9 +104,10 @@ export async function getPerformanceMetrics(filter?: {
     const emergingSetupsCount = snapshots.filter((s) => s.status === "EMERGING").length;
     const pendingEvaluationCount = snapshots.filter((s) => s.outcomeStatus === "PENDING").length;
 
-    const closed = snapshots.filter((s) => s.outcomeStatus === "WIN" || s.outcomeStatus === "LOSS" || s.outcomeStatus === "EXPIRED");
-    const wins = snapshots.filter((s) => s.outcomeStatus === "WIN").length;
-    const losses = snapshots.filter((s) => s.outcomeStatus === "LOSS").length;
+    const closed = onePerTrade(snapshots.filter(isSettled));
+    const trades = new Set(closed);
+    const wins = closed.filter((s) => s.outcomeStatus === "WIN").length;
+    const losses = closed.filter((s) => s.outcomeStatus === "LOSS").length;
     const closedTradesCount = closed.length;
     const winRatePercent = closedTradesCount > 0 ? round2((wins / closedTradesCount) * 100) : 0;
 
@@ -127,7 +132,7 @@ export async function getPerformanceMetrics(filter?: {
       list.push(s);
       byStrategyMap.set(s.strategy, list);
     }
-    const byStrategy = Array.from(byStrategyMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v));
+    const byStrategy = Array.from(byStrategyMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v, trades));
 
     // Grouping by Regime
     const byRegimeMap = new Map<string, PerformanceSnapshotRow[]>();
@@ -136,7 +141,7 @@ export async function getPerformanceMetrics(filter?: {
       list.push(s);
       byRegimeMap.set(s.regimeCondition, list);
     }
-    const byRegime = Array.from(byRegimeMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v));
+    const byRegime = Array.from(byRegimeMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v, trades));
 
     // Grouping by VIX Tier
     const byVixMap = new Map<string, PerformanceSnapshotRow[]>();
@@ -147,7 +152,7 @@ export async function getPerformanceMetrics(filter?: {
       list.push(s);
       byVixMap.set(tier, list);
     }
-    const byVixTier = Array.from(byVixMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v));
+    const byVixTier = Array.from(byVixMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v, trades));
 
     // Grouping by Underlying
     const byUnderlyingMap = new Map<string, PerformanceSnapshotRow[]>();
@@ -156,7 +161,7 @@ export async function getPerformanceMetrics(filter?: {
       list.push(s);
       byUnderlyingMap.set(s.underlyingSymbol, list);
     }
-    const byUnderlying = Array.from(byUnderlyingMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v));
+    const byUnderlying = Array.from(byUnderlyingMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v, trades));
 
     // Grouping by Expiry Distance
     const byExpiryMap = new Map<string, PerformanceSnapshotRow[]>();
@@ -167,7 +172,7 @@ export async function getPerformanceMetrics(filter?: {
       list.push(s);
       byExpiryMap.set(tier, list);
     }
-    const byExpiryDistance = Array.from(byExpiryMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v));
+    const byExpiryDistance = Array.from(byExpiryMap.entries()).map(([k, v]) => calculateGroupMetrics(k, v, trades));
 
     return {
       overall: {
@@ -263,7 +268,11 @@ export async function evaluateSnapshotOutcome(snapshotId: string): Promise<Oppor
 
   // An outcome can only be known once the position has actually settled -
   // pricing it earlier records a result the trade never had.
-  if (settlement.getTime() > Date.now()) {
+  // Expiries are stored as a date (midnight UTC = 05:30 IST): the contract trades until that day's 15:30 IST close.
+  // The exchange's closing price is worked out after that (17 Dec 2026: SENSEX 83,641.06 at 15:35, 83,586.55 by 15:56).
+  const settlementDay = istDateKey(settlement);
+  const settlementClose = new Date(`${settlementDay}T16:15:00+05:30`);
+  if (settlementClose.getTime() > Date.now()) {
     throw new BadRequestError(`Opportunity snapshot '${snapshotId}' hasn't reached expiry yet - its outcome can't be evaluated`);
   }
 
@@ -272,7 +281,6 @@ export async function evaluateSnapshotOutcome(snapshotId: string): Promise<Oppor
   // Daily candles are stamped at IST midnight (18:30 UTC the day before), so
   // query with a margin and filter by IST trading date.
   const generationDay = istDateKey(snapshot.generatedAt);
-  const settlementDay = istDateKey(settlement);
   const margin = 36 * 60 * 60 * 1000;
   const candles = (
     await candleRepository.findRange(instrument.id, "day", new Date(snapshot.generatedAt.getTime() - margin), new Date(settlement.getTime() + margin))
@@ -286,6 +294,12 @@ export async function evaluateSnapshotOutcome(snapshotId: string): Promise<Oppor
     throw new BadRequestError(
       `No daily candle for ${snapshot.underlyingSymbol} on the settlement date ${settlementDay} - sync candles before evaluating this outcome`
     );
+  }
+
+  // The day's candle is stored while the session is still running; until it is rewritten after the close, its "close" is
+  // only the price at the time it was saved.
+  if (lastCandle.updatedAt < settlementClose) {
+    throw new BadRequestError(`The ${settlementDay} daily candle for ${snapshot.underlyingSymbol} was saved before the closing price was final (16:15 IST) - sync candles before evaluating this outcome`);
   }
 
   const entrySpot = Number(snapshot.spotPriceAtGeneration);

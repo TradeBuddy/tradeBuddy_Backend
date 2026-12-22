@@ -84,12 +84,29 @@ export function mapCalendarEvent(event: PublicCalendarEvent): CreateMarketEventI
   };
 }
 
-/** Past events are backfilled on the first successful sync of each process, then only the window ahead is refreshed. */
+/** Past events are backfilled once, then only the window ahead is refreshed. */
 let historyBackfilled = false;
+
+/** Days of the recent past re-read when the history is already stored - covers a server outage of up to a week. */
+export const RECENT_REFRESH_DAYS = 7;
+
+/**
+ * Where a sync starts. The full lookback only when the database doesn't hold it yet: re-importing two years (thousands
+ * of upserts) on every restart held the 1-vCPU server's database for minutes each time (22 Dec 2026). Pure.
+ */
+export function calendarSyncFrom(now: Date, state: { backfilledThisProcess: boolean; historyStored: boolean }, lookBackDays: number): Date {
+  if (state.backfilledThisProcess) return now;
+  const days = state.historyStored ? Math.min(RECENT_REFRESH_DAYS, lookBackDays) : lookBackDays;
+  return new Date(now.getTime() - days * 86_400_000);
+}
 
 export async function syncEconomicCalendar(): Promise<number> {
   const now = new Date();
-  const from = historyBackfilled ? now : new Date(now.getTime() - env.economicCalendar.lookBackDays * 86_400_000);
+  const lookBackDays = env.economicCalendar.lookBackDays;
+  // History counts as stored when an imported event sits near the far end of the lookback (a week of slack).
+  const historyStored = !historyBackfilled
+    && await marketEventRepository.hasImportedBefore(new Date(now.getTime() - Math.max(0, lookBackDays - RECENT_REFRESH_DAYS) * 86_400_000));
+  const from = calendarSyncFrom(now, { backfilledThisProcess: historyBackfilled, historyStored }, lookBackDays);
   const to = new Date(now.getTime() + env.economicCalendar.lookAheadDays * 86_400_000);
   const date = (value: Date) => value.toISOString().slice(0, 10);
   const rawEvents: PublicCalendarEvent[] = [];

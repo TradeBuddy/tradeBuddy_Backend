@@ -98,6 +98,20 @@ export async function deleteImportedMissing(from: Date, to: Date, keep: Array<{ 
   }
 }
 
+/** Whether an imported event starting on or before `date` is stored - the economic calendar's history is already there. */
+export async function hasImportedBefore(date: Date): Promise<boolean> {
+  try {
+    const row = await prisma.marketEvent.findFirst({
+      where: { startDate: { lte: date }, description: { startsWith: IMPORTED_DESCRIPTION_PREFIX } },
+      select: { id: true },
+    });
+    return row !== null;
+  } catch (error) {
+    logger.error({ error }, "Failed to check stored economic-calendar history");
+    throw new DatabaseError("Failed to check stored market events");
+  }
+}
+
 export async function deleteExamples(): Promise<number> {
   try {
     const result = await prisma.marketEvent.deleteMany({

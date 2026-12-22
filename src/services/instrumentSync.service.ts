@@ -5,7 +5,8 @@ import { clearOptionChainCaches } from "./optionChain.service.js";
  * server.ts (contracts expire and new ones list regularly, so this isn't a
  * one-time thing) - see instrumentSyncIntervalMs in config/env.ts.
  */
-import { gunzipSync } from "node:zlib";
+import { gunzip } from "node:zlib";
+import { promisify } from "node:util";
 import axios from "axios";
 import type { InstrumentType, OptionType } from "@prisma/client";
 import { prisma } from "../config/database.js";
@@ -125,6 +126,30 @@ function findUnderlying(
   return TRACKED_UNDERLYINGS.find((symbol) => entry.trading_symbol.startsWith(`${symbol} `));
 }
 
+const gunzipAsync = promisify(gunzip);
+const BATCH_SIZE = 500;
+/** A sync must match at least this share of the instruments active before it, or it is not applied. */
+const MIN_MATCHED_SHARE = 0.5;
+const DEADLOCK_RETRIES = 3;
+
+/** PostgreSQL deadlock (40P01) / Prisma write conflict (P2034): another writer held the same rows - safe to retry. */
+export function isDeadlock(error: unknown): boolean {
+  const e = error as { code?: string; message?: string } | null;
+  return e?.code === "P2034" || /40P01|deadlock detected/i.test(e?.message ?? "");
+}
+
+export async function withDeadlockRetry<T>(run: () => Promise<T>, retries = DEADLOCK_RETRIES, pauseMs = 1_000): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      if (attempt >= retries || !isDeadlock(error)) throw error;
+      logger.warn({ attempt: attempt + 1 }, "Instrument sync batch deadlocked - retrying");
+      await new Promise((resolve) => setTimeout(resolve, pauseMs * (attempt + 1)));
+    }
+  }
+}
+
 export interface InstrumentSyncResult {
   fetchedTotal: number;
   matchedCount: number;
@@ -132,10 +157,9 @@ export interface InstrumentSyncResult {
 
 /**
  * Downloads the current instrument master, upserts every matching row as
- * active, and deactivates every previously-managed row that is no longer
- * present (an expired option/future, a delisted stock). Deactivating first
- * and letting the upsert re-activate is simpler and safer than diffing key
- * sets, since every row this app manages comes from this same fetch.
+ * active, then deactivates every previously-active row that is no longer
+ * present (an expired option/future, a delisted stock). Retiring last, in one
+ * statement, means a sync that fails part-way never empties the live list.
  */
 export async function syncInstruments(): Promise<InstrumentSyncResult> {
   logger.info(`Downloading Upstox instrument master from ${INSTRUMENT_MASTER_URL}`);
@@ -145,7 +169,8 @@ export async function syncInstruments(): Promise<InstrumentSyncResult> {
     timeout: 60_000,
   });
 
-  const json = gunzipSync(response.data).toString("utf-8");
+  // Async: the ~70 MB unzip runs on libuv's thread pool instead of freezing requests and the live feed.
+  const json = (await gunzipAsync(response.data)).toString("utf-8");
   const entries = JSON.parse(json) as UpstoxInstrumentMasterEntry[];
 
   const classified = entries
@@ -184,25 +209,38 @@ export async function syncInstruments(): Promise<InstrumentSyncResult> {
     isActive: true,
   }));
 
-  // Deactivate everything we manage first; the upserts below re-activate
-  // whatever is still genuinely listed.
-  await prisma.instrument.updateMany({ data: { isActive: false } });
+  // A download that lost most of the list must not retire the instruments it left out.
+  const activeBefore = await prisma.instrument.count({ where: { isActive: true } });
+  if (rows.length === 0 || rows.length < activeBefore * MIN_MATCHED_SHARE) {
+    throw new Error(`Instrument master matched only ${rows.length} rows against ${activeBefore} active - not applied`);
+  }
 
-  const BATCH_SIZE = 500;
-
+  // Upsert (re-activate) first, retire last: a sync that stops part-way leaves the previous list active. The old order -
+  // deactivate everything, then re-activate in batches - left 27 of 1,595 futures and 0 indices active for hours when a
+  // batch deadlocked (22 Dec 2026), and nothing re-synced it because the surviving rows looked fresh.
   for (let i = 0; i < rows.length; i += BATCH_SIZE) {
     const batch = rows.slice(i, i + BATCH_SIZE);
-
-    await prisma.$transaction(
-      batch.map((row) =>
-        prisma.instrument.upsert({
-          where: { instrumentKey: row.instrumentKey },
-          create: row,
-          update: row,
-        })
+    await withDeadlockRetry(() =>
+      prisma.$transaction(
+        batch.map((row) =>
+          prisma.instrument.upsert({
+            where: { instrumentKey: row.instrumentKey },
+            create: row,
+            update: row,
+          })
+        )
       )
     );
   }
+
+  // Retire what the master no longer lists (an expired contract, a delisted stock) in one statement.
+  const keys = rows.map((row) => row.instrumentKey);
+  const retired = await withDeadlockRetry(() =>
+    // An anti-join hashes the ~16k keys (27 ms); NOT (key = ANY(array)) compared them row by row (2 s).
+    prisma.$executeRaw`UPDATE "Instrument" i SET "isActive" = false WHERE i."isActive"
+      AND NOT EXISTS (SELECT 1 FROM unnest(${keys}::text[]) AS k(key) WHERE k.key = i."instrumentKey")`
+  );
+  logger.info({ retired }, "Instruments no longer listed were deactivated");
 
   logger.info({ count: rows.length }, "Instrument sync complete");
 
@@ -226,13 +264,32 @@ export function onInstrumentsSynced(listener: () => void | Promise<void>): () =>
 }
 
 let syncInFlight: Promise<InstrumentSyncResult> | null = null;
+/** The last sync failed: the next hourly check runs again instead of trusting the stored rows' freshness. */
+let lastSyncFailed = false;
 
 /** One download at a time - a second caller waits for the sync already running. */
 export function runInstrumentSync(): Promise<InstrumentSyncResult> {
-  syncInFlight ??= syncInstruments().finally(() => {
-    syncInFlight = null;
-  });
+  syncInFlight ??= syncInstruments()
+    .then(
+      (result) => {
+        lastSyncFailed = false;
+        return result;
+      },
+      (error: unknown) => {
+        lastSyncFailed = true;
+        throw error;
+      }
+    )
+    .finally(() => {
+      syncInFlight = null;
+    });
   return syncInFlight;
+}
+
+/** Test hook. */
+export function resetInstrumentSyncState(): void {
+  lastSyncFailed = false;
+  syncInFlight = null;
 }
 
 /**
@@ -245,8 +302,11 @@ export async function ensureInstrumentsFresh(maxAgeMs: number, now = Date.now())
   const latest = await prisma.instrument.aggregate({ where: { isActive: true }, _max: { updatedAt: true }, _count: { _all: true } });
   const count = latest._count._all;
   const updatedAt = latest._max.updatedAt?.getTime() ?? 0;
-  if (count > 0 && now - updatedAt < maxAgeMs) return false;
-  logger.info({ count, lastSyncedAt: latest._max.updatedAt ?? null }, count === 0 ? "Instrument list is empty - syncing now" : "Instrument list is stale - syncing now");
+  if (count > 0 && now - updatedAt < maxAgeMs && !lastSyncFailed) return false;
+  logger.info(
+    { count, lastSyncedAt: latest._max.updatedAt ?? null },
+    count === 0 ? "Instrument list is empty - syncing now" : lastSyncFailed ? "Last instrument sync failed - retrying now" : "Instrument list is stale - syncing now"
+  );
   await runInstrumentSync();
   return true;
 }

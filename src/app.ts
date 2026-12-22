@@ -30,6 +30,9 @@ import watchlistRoutes from "./routes/watchlist.routes.js";
 
 export function createApp(): Express {
   const app = express();
+  // nginx on the same host forwards every request: trust only a loopback proxy's X-Forwarded-For, so req.ip is the
+  // visitor - otherwise every per-IP rate limit (forgot-password: 5 per 15 min) was one bucket shared by all visitors.
+  app.set("trust proxy", "loopback");
 
   // CSP is disabled because this is a JSON API plus the Swagger UI page,
   // which needs inline scripts/styles that a strict default CSP would block.

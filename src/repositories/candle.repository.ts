@@ -131,13 +131,26 @@ export async function findRange(
   }
 }
 
-/** Every (instrumentId, interval) pair that already has at least one stored candle - what the periodic incremental-only job re-syncs. */
-export async function findDistinctSyncedPairs(): Promise<
+/**
+ * How far back findDistinctSyncedPairs looks. The periodic sync touches every pair it owns each trading day, so a live
+ * pair always has a candle well inside this window (the longest market closure is a few days; a monthly candle is at
+ * most ~31 days old). A pair silent for longer is dead - ensureRequiredHistory still backfills every pair the
+ * analysis needs.
+ */
+export const SYNCED_PAIR_WINDOW_DAYS = 60;
+
+/**
+ * Every (instrumentId, interval) pair with a stored candle in the last SYNCED_PAIR_WINDOW_DAYS - what the periodic
+ * incremental-only job re-syncs. The time filter lets TimescaleDB read only the newest chunks: a GROUP BY over the whole
+ * table read all ~55M candles every 15 minutes, 13+ minutes on the 1-vCPU server (22 Dec 2026), and kept running in
+ * PostgreSQL after each restart. Same 574 tracked pairs as the full scan on the 21 Dec local copy, 0.45 s vs 5.8 s.
+ */
+export async function findDistinctSyncedPairs(now = new Date()): Promise<
   Array<{ instrumentId: string; interval: string }>
 > {
   try {
-    // groupBy runs in the database; findMany({ distinct }) fetched every candle row and de-duplicated here (minutes).
-    const rows = await prisma.candle.groupBy({ by: ["instrumentId", "interval"] });
+    const since = new Date(now.getTime() - SYNCED_PAIR_WINDOW_DAYS * 86_400_000);
+    const rows = await prisma.candle.groupBy({ by: ["instrumentId", "interval"], where: { timestamp: { gte: since } } });
     return rows.map(({ instrumentId, interval }) => ({ instrumentId, interval }));
   } catch (error) {
     logger.error({ error }, "Failed to list synced candle instrument/interval pairs");

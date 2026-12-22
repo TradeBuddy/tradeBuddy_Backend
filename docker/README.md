@@ -48,5 +48,9 @@ git pull && docker compose up -d --build  # deploy a new version (backend restar
 6. `docker compose up -d` (no quiet file), then host nginx + Certbot: `location / { proxy_pass http://127.0.0.1:8080; }`
    with the WebSocket headers (`Upgrade`, `Connection "upgrade"`, `proxy_read_timeout 3600s`) and
    `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto $scheme;`.
+   The panel container already gzips API answers; the host nginx passes them through as they are.
+
+The backend runs with `NODE_ENV=production` (JSON logs at info level) whatever the backend `.env` says; quiet mode
+switches it to development so sign-up codes go to the log. Container logs are capped at 5 x 50 MB per service.
 
 Undo / reset the database: `docker compose down` keeps data; `docker compose down -v` deletes the `pgdata` volume.

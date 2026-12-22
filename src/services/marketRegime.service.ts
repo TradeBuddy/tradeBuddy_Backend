@@ -812,7 +812,10 @@ export async function getMarketRegimeWithChain(
       chain,
     };
   } catch (error) {
-    logger.error({ error, underlyingSymbol }, "Failed to compute market regime");
+    // No live price yet (or an unknown symbol) is expected - the radar asks for every symbol on every scan, so logging
+    // it as an error with a stack flooded the log while the feed was down. The caller decides what to tell the user.
+    if (error instanceof NotFoundError) logger.debug({ underlyingSymbol, reason: error.message }, "Market regime not available");
+    else logger.error({ error, underlyingSymbol }, "Failed to compute market regime");
     throw error;
   }
 }

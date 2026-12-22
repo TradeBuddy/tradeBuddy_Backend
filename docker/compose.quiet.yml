@@ -14,3 +14,5 @@ services:
       DERIVATIVE_HISTORY_ENABLED: "false"
       EOD_REPORT_ENABLED: "false"
       SMTP_URL: ""
+      # No SMTP and no WhatsApp here: development mode writes sign-up and reset codes to the log instead of refusing.
+      NODE_ENV: development

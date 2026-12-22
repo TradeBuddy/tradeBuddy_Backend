@@ -2,11 +2,19 @@
 # Every port is bound to 127.0.0.1: on a server, the host's nginx (TLS) proxies the domain to the panel port.
 name: tradebuddy
 
+# Container logs are capped (Docker's default json-file log on Linux grows without limit): 5 files x 50 MB each.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   db:
     # Same PostgreSQL major + TimescaleDB version as the data it restores (dumps only restore into the same TimescaleDB).
     image: timescale/timescaledb:2.32.3-pg18
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-tradebuddy}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in docker/.env}
@@ -33,6 +41,7 @@ services:
       context: ..
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging: *logging
     depends_on:
       db:
         condition: service_healthy
@@ -42,6 +51,9 @@ services:
       # Overrides the .env's DATABASE_URL: inside Docker the database is the `db` service.
       DATABASE_URL: postgresql://${POSTGRES_USER:-tradebuddy}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-tradebuddy}?connection_limit=20&pool_timeout=20
       PORT: "5000"
+      # Production by default, whatever the .env says: plain JSON logs at info level (development pretty-prints every
+      # debug line, which costs CPU). Override with NODE_ENV in docker/.env only for a test copy.
+      NODE_ENV: ${NODE_ENV:-production}
       UPSTOX_AUTO_LOGIN_HEADLESS: "true"
       WHATSAPP_WEB_HEADLESS: "true"
     volumes:
@@ -68,6 +80,7 @@ services:
         VITE_LEGAL_CONTACT_EMAIL: ${VITE_LEGAL_CONTACT_EMAIL:-}
         VITE_LEGAL_ENTITY_NAME: ${VITE_LEGAL_ENTITY_NAME:-}
     restart: unless-stopped
+    logging: *logging
     depends_on:
       - backend
     ports:

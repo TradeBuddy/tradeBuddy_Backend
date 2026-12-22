@@ -47,6 +47,7 @@ import { readyQuotesCheck } from "./readinessPolicy.js";
 import { applyTimeframeSignals, timeframeFitsAt } from "./timeframeSignal.service.js";
 import { applyHoldingOutlook, rankForShortHold, splitByHoldEdge, splitByHolding } from "./holdingOutlook.js";
 import { structureKeyFor, type Incumbents } from "./opportunityRanking.js";
+import { NotFoundError } from "../utils/errors.js";
 
 let lastTickCounters = { accepted: 0, rejected: 0 };
 
@@ -1034,7 +1035,9 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
       }
     } catch (err) {
       noTradeReasonBySymbol.set(symbol, "Evaluation failed for this underlying");
-      logger.debug({ err, symbol }, "Scan skipped or failed for symbol");
+      // A missing live price is already logged (once, briefly) where it was found - no stack for it here either.
+      if (err instanceof NotFoundError) logger.debug({ symbol, reason: err.message }, "Scan skipped for symbol");
+      else logger.debug({ err, symbol }, "Scan skipped or failed for symbol");
     }
   });
 

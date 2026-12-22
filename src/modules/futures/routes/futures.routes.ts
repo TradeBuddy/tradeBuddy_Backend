@@ -96,7 +96,8 @@ const radarQuerySchema = z.object({
   minScore: z.coerce.number().min(0).max(100).optional(),
   status: z.enum(["EMERGING", "WATCH", "READY", "REJECTED"]).optional(),
   /** Spec §9 classification filters. */
-  classStatus: z.enum(["READY", "WATCH", "EMERGING", "AVOID", "NO_TRADE", "DATA_UNAVAILABLE"]).optional(),
+  /** One status, or several joined by commas ("READY,WATCH,AVOID") - lets a widget fetch just what it shows. */
+  classStatus: z.string().regex(/^(READY|WATCH|EMERGING|AVOID|NO_TRADE|DATA_UNAVAILABLE)(,(READY|WATCH|EMERGING|AVOID|NO_TRADE|DATA_UNAVAILABLE))*$/).optional(),
   direction: z.enum(["BUY", "SELL", "NEUTRAL"]).optional(),
   regime: z.string().max(40).optional(),
   dataStatus: z.enum(["LIVE", "FRESH", "STALE", "INCOMPLETE", "HISTORICAL_ONLY", "FEED_DISCONNECTED", "INSUFFICIENT_HISTORY", "UNAVAILABLE"]).optional(),

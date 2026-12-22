@@ -418,6 +418,7 @@ export interface RadarQuery {
   minScore?: number;
   status?: string;
   symbol?: string;
+  /** One classification status, or several joined by commas. */
   classStatus?: string;
   direction?: string;
   regime?: string;
@@ -577,6 +578,7 @@ export async function getRadar(userId: string, query: RadarQuery = {}) {
       const withAll = { ...gated, readiness, eligibility, buyGate, entryTiming: entryTimingOf(gated, eligibility) };
       return { ...withAll, rank: rankOf(withAll, cfg) };
     });
+  const classStatuses = query.classStatus ? new Set(query.classStatus.split(",")) : null;
   const items = all
     .filter((p) =>
       (!query.profile || p.profile === query.profile) &&
@@ -585,7 +587,7 @@ export async function getRadar(userId: string, query: RadarQuery = {}) {
       (!query.strategy || p.strategyId === query.strategy || p.classification.candidateStrategyId === query.strategy || p.strategies.some((s) => s.id === query.strategy && s.eligible)) &&
       (query.minScore === undefined || Math.max(p.technicalScore.buy, p.technicalScore.sell) >= query.minScore) &&
       (!query.status || p.status === query.status) &&
-      (!query.classStatus || p.classification.status === query.classStatus) &&
+      (!classStatuses || classStatuses.has(p.classification.status)) &&
       (!query.direction || p.classification.direction === query.direction) &&
       (!query.regime || p.marketRegime.directional === query.regime) &&
       (!query.dataStatus || p.dataStatus === query.dataStatus) &&

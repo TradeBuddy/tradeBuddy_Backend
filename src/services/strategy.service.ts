@@ -1300,7 +1300,9 @@ export async function findOpportunity(
 
     return result(opportunities, null);
   } catch (error) {
-    logger.error({ error, underlyingSymbol }, "Failed to find option opportunity");
+    // Expected while a symbol has no live price yet - see marketRegime.service.ts. Real failures stay errors.
+    if (error instanceof NotFoundError) logger.debug({ underlyingSymbol, reason: error.message }, "Option opportunity not available");
+    else logger.error({ error, underlyingSymbol }, "Failed to find option opportunity");
     throw error;
   }
 }

@@ -1,0 +1,77 @@
+# TradeBuddy: TimescaleDB + backend + panel. Run from this folder: `docker compose up -d --build` (see README.md).
+# Every port is bound to 127.0.0.1: on a server, the host's nginx (TLS) proxies the domain to the panel port.
+name: tradebuddy
+
+services:
+  db:
+    # Same PostgreSQL major + TimescaleDB version as the data it restores (dumps only restore into the same TimescaleDB).
+    image: timescale/timescaledb:2.32.3-pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tradebuddy}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in docker/.env}
+      POSTGRES_DB: ${POSTGRES_DB:-tradebuddy}
+      # timescaledb-tune sizes memory settings at first start from these.
+      TS_TUNE_MEMORY: ${DB_MEMORY:-2GB}
+      TS_TUNE_NUM_CPUS: ${DB_CPUS:-2}
+    command: ["postgres", "-c", "shared_preload_libraries=timescaledb,pg_stat_statements", "-c", "max_connections=100"]
+    # PostgreSQL 18 images keep data under /var/lib/postgresql/18/docker: mount the parent.
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./backups:/backups
+    ports:
+      - "127.0.0.1:${DB_PORT:-5434}:5432"
+    shm_size: 512mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  backend:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - ${BACKEND_ENV_FILE:-../.env}
+    environment:
+      # Overrides the .env's DATABASE_URL: inside Docker the database is the `db` service.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tradebuddy}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-tradebuddy}?connection_limit=20&pool_timeout=20
+      PORT: "5000"
+      UPSTOX_AUTO_LOGIN_HEADLESS: "true"
+      WHATSAPP_WEB_HEADLESS: "true"
+    volumes:
+      # Archives, reports, WhatsApp session, backtest outputs: kept outside the image.
+      - ${STORAGE_DIR:-../storage}:/app/storage
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-5050}:5000"
+    # Chrome needs more shared memory than Docker's 64 MB default.
+    shm_size: 1gb
+    init: true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 5
+
+  panel:
+    build:
+      context: ${PANEL_DIR:-../../tradeBuddy_Panel}
+      dockerfile: Dockerfile
+      args:
+        VITE_ADMIN_CONTACT_EMAIL: ${VITE_ADMIN_CONTACT_EMAIL:-}
+        VITE_LEGAL_CONTACT_EMAIL: ${VITE_LEGAL_CONTACT_EMAIL:-}
+        VITE_LEGAL_ENTITY_NAME: ${VITE_LEGAL_ENTITY_NAME:-}
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:${PANEL_PORT:-8080}:80"
+
+volumes:
+  pgdata:

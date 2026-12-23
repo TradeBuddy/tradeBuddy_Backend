@@ -1,5 +1,8 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import type { StrategyLegDto } from "../models/strategy.model.js";
 import { orderCharges } from "../modules/futures/calculations/charges.js";
+import { logger } from "../utils/logger.js";
 import { istDateKey } from "../utils/marketHours.js";
 import { datedRates, type Exchange, type Product } from "./chargeSchedule.js";
 
@@ -12,7 +15,7 @@ import { datedRates, type Exchange, type Product } from "./chargeSchedule.js";
  *
  * This is NOT validation: a move that already happened says nothing certain about the next one, and the rule itself has
  * not been backtested. Auto-pilot does not act on it (validationGate.ts).
- * In memory only: after a restart a setup is followed again from the next scan.
+ * The day's entries are kept in a small file (startTodayStore), so a restart during market hours carries on from them.
  */
 export interface BookQuote { bid: number | null; ask: number | null }
 export interface TodayLeg { key: string; action: "BUY" | "SELL"; entry: number; lotSize: number; product: Product | "EQUITY"; exchange: Exchange; existing?: boolean }
@@ -32,6 +35,53 @@ export const TODAY_MIN_PROFIT = 100;
 /** A short quote gap keeps the day's result; only contracts without a price for this long are replaced by the ones offered now. */
 export const UNPRICED_RESTART_MS = 5 * 60_000;
 const tracks = new Map<string, TodayTrack>();
+
+const SAVE_AFTER_MS = 1_000;
+/** Null until startTodayStore: tests and scripts never touch the running app's file. */
+let storeFile: string | null = null;
+let saveTimer: NodeJS.Timeout | null = null;
+
+function writeStore(): void {
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = null;
+  if (!storeFile) return;
+  try {
+    mkdirSync(path.dirname(storeFile), { recursive: true });
+    writeFileSync(`${storeFile}.tmp`, JSON.stringify([...tracks]));
+    renameSync(`${storeFile}.tmp`, storeFile);
+  } catch (error) {
+    logger.warn({ error }, "Today's setup entries not saved - a restart now would follow them afresh");
+  }
+}
+/** Saves shortly after a change; the many changes of one scan become one write. */
+function changed(): void {
+  if (!storeFile || saveTimer) return;
+  saveTimer = setTimeout(writeStore, SAVE_AFTER_MS);
+  saveTimer.unref();
+}
+
+const isTrack = (t: unknown, day: string): t is TodayTrack => {
+  const x = t as TodayTrack | null;
+  return !!x && x.day === day && Number.isFinite(x.since) && Array.isArray(x.legs) && x.legs.length > 0 && x.legs.every((l) => typeof l?.key === "string" && (l.action === "BUY" || l.action === "SELL") && Number.isFinite(l.lotSize));
+};
+
+/**
+ * Loads today's entries (an earlier day's are ignored) and keeps the file up to date from here on. An unreadable file
+ * only means starting afresh. Call once, before the radars start; returns the final save for shutdown.
+ */
+export function startTodayStore(file = path.resolve("storage/today-tracks.json"), now = Date.now()): () => void {
+  storeFile = file;
+  try {
+    const rows = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Array<[string, unknown]>) : [];
+    const day = istDateKey(new Date(now));
+    // The time the app was down is not a missing price: the unpriced clock starts again.
+    for (const [key, track] of rows) if (isTrack(track, day)) tracks.set(key, { ...track, unpricedSince: null });
+    if (tracks.size) logger.info({ setups: tracks.size }, "Today's setup entries restored after a restart");
+  } catch (error) {
+    logger.warn({ error }, "Today's setup entries could not be read - following setups afresh");
+  }
+  return () => { writeStore(); storeFile = null; };
+}
 
 const valid = (v: number | null | undefined): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
 const hhmm = (t: number) => new Date(t).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -64,7 +114,10 @@ export function todayNetPnl(legs: TodayLeg[], quoteOf: (key: string) => BookQuot
 export function todayCheck(key: string, legs: TodayLeg[], quoteOf: (key: string) => BookQuote | null | undefined, now: number): TodayResult {
   const day = istDateKey(new Date(now));
   let track = tracks.get(key);
-  if (!track || track.day !== day) tracks.set(key, (track = { day, since: now, legs }));
+  if (!track || track.day !== day) {
+    tracks.set(key, (track = { day, since: now, legs }));
+    changed();
+  }
   let net = todayNetPnl(track.legs, quoteOf, day);
   if (net !== null) track.unpricedSince = null;
   else {
@@ -72,12 +125,15 @@ export function todayCheck(key: string, legs: TodayLeg[], quoteOf: (key: string)
     const offered = now - track.unpricedSince >= UNPRICED_RESTART_MS ? todayNetPnl(legs, quoteOf, day) : null;
     if (offered !== null) {
       tracks.set(key, (track = { day, since: now, legs }));
+      changed();
       net = offered;
     }
   }
   const since = hhmm(track.since);
   if (net === null) return { ok: false, netPnl: null, since: track.since, detail: `no live bid / ask to measure today's result (followed since ${since})` };
-  track.inProfit = track.inProfit ? net > 0 : net >= TODAY_MIN_PROFIT;
+  const inProfit = track.inProfit ? net > 0 : net >= TODAY_MIN_PROFIT;
+  if (inProfit !== !!track.inProfit) changed();
+  track.inProfit = inProfit;
   if (!track.inProfit && net > 0) return { ok: false, netPnl: net, since: track.since, detail: `up only ${rupees(net)} per lot after charges since ${since} today - READY from ${rupees(TODAY_MIN_PROFIT)}` };
   return track.inProfit
     ? { ok: true, netPnl: net, since: track.since, detail: `up ${rupees(net)} per lot after charges since ${since} today` }
@@ -86,7 +142,7 @@ export function todayCheck(key: string, legs: TodayLeg[], quoteOf: (key: string)
 
 /** The setup's own invalidation level broke: its old result no longer describes it, so it is followed afresh. */
 export function resetToday(key: string): void {
-  tracks.delete(key);
+  if (tracks.delete(key)) changed();
 }
 export function clearTodayTracks(): void {
   tracks.clear();

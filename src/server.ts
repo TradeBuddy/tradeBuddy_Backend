@@ -26,6 +26,7 @@ import { ensureInstrumentsFresh, onInstrumentsSynced } from "./services/instrume
 import { resetUniverseCache } from "./services/radarSelection.service.js";
 import { ensureRequiredHistory, runIncrementalSyncForTrackedCandles } from "./services/candleSync.service.js";
 import { startFuturesWorkers } from "./modules/futures/workers/futures.workers.js";
+import { startTodayStore } from "./services/todayGate.js";
 import { startPlaybookPaper } from "./services/playbookPaper.js";
 import { startRealCloseWorker } from "./modules/optionsRealBacktest/closeBuilder.js";
 import type { MarketTick } from "./models/market.model.js";
@@ -107,6 +108,7 @@ async function main(): Promise<void> {
   // Start Options Radar background scanner
   // Logs any event-loop stall (slow pages, socket drops) with the jobs that were running.
   const stopStallWatch = startStallWatch();
+  const stopTodayStore = startTodayStore();
   radarService.startRadarScanner(env.market.radarScanIntervalMs);
 
   // Daily 08:00/08:30/08:45/09:00 IST Upstox Access Token Request job (each sends the user an approval prompt in the
@@ -451,6 +453,7 @@ async function main(): Promise<void> {
     await stopTickRecorder();
     stopSchemaWatch();
     radarService.stopRadarScanner();
+    stopTodayStore();
     stopStallWatch();
     connectionService.stopTokenRequestScheduler();
     await stopUpstoxAutoLogin();

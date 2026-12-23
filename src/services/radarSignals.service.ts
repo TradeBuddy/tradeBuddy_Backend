@@ -15,7 +15,7 @@ import { keyForUnderlyingSymbol } from "./instrumentRegistry.js";
 import * as connectionRepository from "../repositories/connection.repository.js";
 import * as upstoxClient from "../integrations/upstox/upstox.client.js";
 import { mapQuoteToTick } from "../integrations/upstox/upstox.mapper.js";
-import { GAP_FADE_EXIT_AT, INDICATOR_COOLDOWN_MS, MOMENTUM_LOCK_ARM, gapFadeExit, indicatorExit, istMinutes, middayMomentumExit, momentumCheckpoint } from "./autoPilot.service.js";
+import { GAP_FADE_EXIT_AT, INDICATOR_COOLDOWN_MS, MOMENTUM_KEEP_ARM, gapFadeExit, indicatorExit, istMinutes, middayMomentumExit, momentumCheckpoint } from "./autoPilot.service.js";
 import { AUTO_SIGNAL_EVIDENCE, MAX_CHASE, MONEY_GUIDE, RADAR_MOMENTUM_CHECKPOINTS, autoSignalsNow, decorateBuy, rankSignals, roundTripCharges, type AutoSignal, type Experiment, type HiddenSignal } from "./autoSignals.service.js";
 import { entryState, signalQualityConfig } from "./signalQuality.js";
 import { getLatestPrediction } from "./predictionCache.js";
@@ -93,6 +93,7 @@ export function shouldRecord(s: Pick<AutoSignal, "symbol" | "experiment">, today
 /** Plain-language exit reason from the signal's own exit rule. Pure. */
 export function plainExitReason(rule: string): string {
   if (/book profit/i.test(rule)) return "Target hit (+50%)";
+  if (/protect profit/i.test(rule)) return "Profit protected (it fell back from its best)";
   if (/lock the gain/i.test(rule)) return "Trailing exit (fell 25% from its best)";
   if (/time exit/i.test(rule)) return "15:15 exit";
   if (/stop/i.test(rule)) return "Stop hit";
@@ -427,7 +428,7 @@ function asLogged(s: AutoSignal, row: ReconcileRow): AutoSignal {
   const optionStop = s.experiment === "INDICATOR";
   // The logged price is what the card quotes; the live bid / ask stay on it (D2 current bid, B2 chase check).
   const contract = { ...c, instrumentKey: row.instrumentKey, tradingName: row.contractLabel, premium: entry, ask: c.ask, bid: c.bid, lotSize: lot, costPerLot: Math.round(entry * lot),
-    targetPremium: target, stopPremium: optionStop ? stop : null, maxBuyPrice: r2(entry * (1 + MAX_CHASE)), trailFrom: c.trailFrom !== null ? r2(entry * (1 + MOMENTUM_LOCK_ARM)) : null };
+    targetPremium: target, stopPremium: optionStop ? stop : null, maxBuyPrice: r2(entry * (1 + MAX_CHASE)), trailFrom: c.trailFrom !== null ? r2(entry * (1 + MOMENTUM_KEEP_ARM)) : null };
   const verdict = row.verdict === "STRONG" || row.verdict === "OK" || row.verdict === "WEAK" ? row.verdict : s.today?.verdict ?? "OK";
   const today = s.today ? { ...s.today, verdict,
     profitAtTarget: target !== null ? signalNet(entry, target, lot) : null,

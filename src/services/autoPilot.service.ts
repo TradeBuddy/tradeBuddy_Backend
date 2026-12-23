@@ -2,7 +2,7 @@ import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { profitRetentionGainFloor } from "./profitProtection.js";
 import { readyQuotesCheck, QUOTE_FRESHNESS_MS } from "./readinessPolicy.js";
 import { trackJob } from "../utils/stallWatch.js";
-import type { User } from "@prisma/client";
+import type { TrackedTrade, User } from "@prisma/client";
 import { env } from "../config/env.js";
 import { logger } from "../utils/logger.js";
 import { isIndianMarketOpen, istDateKey } from "../utils/marketHours.js";
@@ -41,8 +41,8 @@ import { breakoutEpisodeStart, duplicateSignalBlock, opportunityIdentity } from 
  * (tradeAlertPrefs.autoPilotEnabled) and only on paper: it auto-locks-and-enters
  * the setups the radar rates QUALIFIED/READY for that user, and auto-closes the
  * positions it opened once the plan's own monitor says to close. It never places
- * a broker order (the app has no order-placement path) and never touches a trade
- * it did not open (every managed trade id is remembered on the user's prefs).
+ * a broker order (the app has no order-placement path). Trades the user bought themselves are closed only when their own
+ * plan says to exit (ownTradeExit, owner 2026-12-23); the ones it opened also follow its tighter stop and warnings.
  */
 
 /**
@@ -581,14 +581,17 @@ const MOMENTUM_STOP_GIVEBACK = 0.5;
 /** Book the option once it is worth this much more than it cost (gross), then look again at the next checkpoint. */
 export const MOMENTUM_BOOK_GAIN = 0.5;
 /**
- * Gain lock: once the option has been up MOMENTUM_LOCK_ARM, it is sold if it falls MOMENTUM_LOCK_GIVEBACK from its best
- * value - a winner isn't left to turn into a loser. Of the loss-cutting exits tested (3 Nov, same data), the only one
+ * Previous gain lock (LEGACY_GAIN_LOCK, replaced 23 Dec 2026 by MOMENTUM_GAIN_LOCK): once the option had been up
+ * MOMENTUM_LOCK_ARM, it was sold if it fell MOMENTUM_LOCK_GIVEBACK from its best value. Of the loss-cutting exits tested (3 Nov, same data), the only one
  * that helped on both indices: worst drawdown NIFTY ₹36,786 -> ₹28,624, SENSEX ₹26,149 -> ₹23,964, average loss ~9%
  * smaller, total about unchanged (NIFTY ₹96,445 vs ₹98,803, SENSEX ₹132,763 vs ₹130,417). A tighter index stop and
  * a premium stop each cut the profit on one index or both.
  */
 export const MOMENTUM_LOCK_ARM = 0.2;
 export const MOMENTUM_LOCK_GIVEBACK = 0.25;
+/** Gain lock now: once the option has been up this much, it is sold when less than MOMENTUM_KEEP of its best profit is left. */
+export const MOMENTUM_KEEP_ARM = 0.1;
+export const MOMENTUM_KEEP = 0.7;
 
 /**
  * Entry guards for the midday-momentum experiment (added 2 Dec 2026 after reviewing a trader's 28 auto-pilot trades -
@@ -654,19 +657,22 @@ export function middayMomentumSignal(input: { dayOpen: number | null | undefined
 }
 
 /**
- * The midday-momentum gain lock. LEGACY (production default, unchanged): armed at +20%, exits on a 25% fall of the
- * WHOLE premium from its best - Rulebook V2 audit (2026-12-09) found this fires below the entry (best +20% -> exit at
- * -10%). PROFIT_RETENTION (research, AP-03): keeps `retention` of the best net gain (services/profitProtection).
- * Switching production to PROFIT_RETENTION needs the experiment's evidence and the owner's approval.
+ * The midday-momentum gain lock. LEGACY: armed at +20%, exits on a 25% fall of the WHOLE premium from its best, which
+ * fires below the entry (best +20% -> exit at -10%). PROFIT_RETENTION: keeps `retention` of the best net gain
+ * (services/profitProtection). In use since 23 Dec 2026 (owner: trades in profit must not end in a loss): MOMENTUM_GAIN_LOCK.
+ * Replayed that day on real 1-minute NIFTY option prices (Oct 2024 - Oct 2026, 1 lot, charges + 0.25% each side, without
+ * the prediction guard): trades up 10%+ that still ended in a loss 132 -> 18, win rate 36% -> 61%, net -Rs 99,008 ->
+ * -Rs 51,009, better in both the older and the newer part. The midday entry itself still LOSES on real prices.
  */
 export type MomentumGainLock = { mode: "LEGACY" } | { mode: "PROFIT_RETENTION"; retention: number; armAtGain?: number; costGain?: number };
 export const LEGACY_GAIN_LOCK: MomentumGainLock = Object.freeze({ mode: "LEGACY" });
+export const MOMENTUM_GAIN_LOCK = Object.freeze({ mode: "PROFIT_RETENTION", retention: MOMENTUM_KEEP, armAtGain: MOMENTUM_KEEP_ARM } as const);
 
 /**
  * Why an open midday-momentum experiment closes now (its own rule only), or null. `gain` / `peakGain`: gross P&L now
  * and at its best, as a share of the premium paid. Pure.
  */
-export function middayMomentumExit(entry: Pick<GapFadeEntry, "optionType" | "stop">, underlying: number | null | undefined, minutes: number, gain: number | null = null, peakGain: number | null = null, lock: MomentumGainLock = LEGACY_GAIN_LOCK): string | null {
+export function middayMomentumExit(entry: Pick<GapFadeEntry, "optionType" | "stop">, underlying: number | null | undefined, minutes: number, gain: number | null = null, peakGain: number | null = null, lock: MomentumGainLock = MOMENTUM_GAIN_LOCK): string | null {
   if (minutes >= GAP_FADE_EXIT_AT) return "Auto-pilot: midday-momentum experiment - time exit 15:15";
   if (gain !== null && gain >= MOMENTUM_BOOK_GAIN) return `Auto-pilot: midday-momentum experiment - book profit, the option is up ${Math.round(gain * 100)}%`;
   if (lock.mode === "PROFIT_RETENTION" && gain !== null && peakGain !== null) {
@@ -996,7 +1002,7 @@ export function autoPilotLevels(trade: LevelsTrade, experiment?: ExperimentTrade
     }
     if (experiment.name === "MIDDAY_MOMENTUM") {
       const target = at(MOMENTUM_BOOK_GAIN);
-      return { rule: "MIDDAY_MOMENTUM", targetNetPnl: rupees(target), stopNetPnl: null, indexStop: experiment.stop, timeExit: "15:15", detail: `Midday momentum: book at +${MOMENTUM_BOOK_GAIN * 100}% on the option${target === null ? "" : ` (${inr(target)})`}; once up ${MOMENTUM_LOCK_ARM * 100}%, sold if it falls ${MOMENTUM_LOCK_GIVEBACK * 100}% from its best; stop if ${experiment.symbol} goes ${side} ${experiment.stop}; out by 15:15` };
+      return { rule: "MIDDAY_MOMENTUM", targetNetPnl: rupees(target), stopNetPnl: null, indexStop: experiment.stop, timeExit: "15:15", detail: `Midday momentum: book at +${MOMENTUM_BOOK_GAIN * 100}% on the option${target === null ? "" : ` (${inr(target)})`}; once up ${MOMENTUM_KEEP_ARM * 100}%, sold when less than ${MOMENTUM_KEEP * 100}% of its best profit is left; stop if ${experiment.symbol} goes ${side} ${experiment.stop}; out by 15:15` };
     }
     return { rule: experiment.name, targetNetPnl: null, stopNetPnl: null, indexStop: experiment.stop, timeExit: "15:15", detail: `Gap fade: stop if ${experiment.symbol} goes ${side} ${experiment.stop}, else out at 15:15` };
   }
@@ -1013,8 +1019,34 @@ export function autoPilotLevels(trade: LevelsTrade, experiment?: ExperimentTrade
   return { rule: "PLAN", targetNetPnl: rupees(target), stopNetPnl: rupees(stopNet), indexStop: null, timeExit: null, detail: parts.length ? `Auto-pilot will ${parts.join("; ")}` : "Auto-pilot: target and stop unknown - closes on the monitor's exit call" };
 }
 
+type OwnTrade = Pick<TrackedTrade, "legs" | "entryFills" | "verification" | "pausedAt">;
+
 /**
- * Sets `autoPilot` on each trade auto-pilot manages for this user (open ones it opened); others get null. For the
+ * Whether auto-pilot may close a trade the user bought themselves. Never one that may be real at their broker (matched to
+ * broker positions, or entered at prices they typed) - closing it here would leave the real one open unwatched - nor one
+ * whose monitoring they paused, nor one built on shares they already own. Pure.
+ */
+export function mayCloseOwnTrade(trade: OwnTrade): boolean {
+  if (trade.verification === "BROKER_MATCHED" || trade.pausedAt) return false;
+  if (Array.isArray(trade.entryFills) && (trade.entryFills as Array<{ source?: string }>).some((fill) => fill?.source === "USER_REPORTED")) return false;
+  return !(Array.isArray(trade.legs) && (trade.legs as Array<{ existingPosition?: boolean }>).some((leg) => leg?.existingPosition));
+}
+
+/** Why auto-pilot closes a user's own trade now, or null: only its plan's exit advice (target, stop, protect profit, time). Pure. */
+export function ownTradeExit(trade: OwnTrade & Pick<TrackedTrade, "recommendation">): string | null {
+  return CLOSE_ACTIONS.has(trade.recommendation) && mayCloseOwnTrade(trade) ? `Auto-pilot: your trade's plan said ${trade.recommendation}` : null;
+}
+
+/** The plan's own target and stop, for a trade the user bought and auto-pilot will close. Pure. */
+export function ownTradeLevels(trade: LevelsTrade): AutoPilotLevels {
+  const { targetPnl, stopPnl } = planLevels(trade.exitPlan, Math.max(0, trade.lots - trade.exitedLots));
+  const rounded = (x: number | null) => (x === null ? null : Math.round(x));
+  return { rule: "PLAN", targetNetPnl: rounded(targetPnl), stopNetPnl: rounded(stopPnl), indexStop: null, timeExit: null, detail: "Auto-pilot will close this trade when its plan says to exit" };
+}
+
+/**
+ * Sets `autoPilot` on each trade auto-pilot manages for this user (open ones it opened, and the user's own
+ * ones it may close while it is on); others get null. For the
  * trade list / detail and the admin pages.
  */
 export async function withAutoPilotLevels<T extends LevelsTrade & { id: string; autoPilot?: AutoPilotLevels | null }>(userId: string, trades: T[]): Promise<T[]> {
@@ -1023,9 +1055,12 @@ export async function withAutoPilotLevels<T extends LevelsTrade & { id: string; 
   if (!user) return trades;
   const cfg = readConfig(user);
   const managed = new Set(cfg.managedIds);
+  const open = cfg.enabled ? await trackedTradeRepository.findOpenByUser(userId).catch(() => []) : [];
+  const ownOpen = new Set(open.filter((trade) => !managed.has(trade.id) && mayCloseOwnTrade(trade)).map((trade) => trade.id));
   for (const trade of trades) {
     const experiment = cfg.experiments[trade.id];
-    trade.autoPilot = managed.has(trade.id) || experiment ? autoPilotLevels(trade, experiment) : null;
+    trade.autoPilot = managed.has(trade.id) || experiment ? autoPilotLevels(trade, experiment)
+      : cfg.enabled && ownOpen.has(trade.id) ? ownTradeLevels(trade) : null;
   }
   return trades;
 }
@@ -1136,11 +1171,11 @@ export async function todaysFiveMinuteCloses(symbol: string, now: number): Promi
 }
 
 /** An open experiment's exit, from the live underlying price. */
-function experimentExitFor(experiment: ExperimentTrade, now: number, gain: number | null = null, peakGain: number | null = null): string | null {
+function experimentExitFor(experiment: ExperimentTrade, now: number, gain: number | null, peakGain: number | null, costGain: number): string | null {
   const key = keyForUnderlyingSymbol(experiment.symbol);
   const underlying = key ? getCurrentTick(key)?.ltp : null;
   if (experiment.name === "INDICATOR") return indicatorExit(gain, istMinutes(now));
-  return experiment.name === "MIDDAY_MOMENTUM" ? middayMomentumExit(experiment, underlying, istMinutes(now), gain, peakGain) : gapFadeExit(experiment, underlying, istMinutes(now));
+  return experiment.name === "MIDDAY_MOMENTUM" ? middayMomentumExit(experiment, underlying, istMinutes(now), gain, peakGain, { ...MOMENTUM_GAIN_LOCK, costGain }) : gapFadeExit(experiment, underlying, istMinutes(now));
 }
 
 /** Shared across one pass: accounts per underlying (updated as users buy) and the market's trend. */
@@ -1202,7 +1237,7 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
         dataStale: trade.dataStale,
         ...planLevels(trade.exitPlan, trade.lots - trade.exitedLots),
         entryCost: entrySpread(trade.legs, trade.lots - trade.exitedLots) + charges,
-        ...(cfg.experiments[trade.id] ? { experimentExit: experimentExitFor(cfg.experiments[trade.id], now, premiumGain(trade.legs, trade.lots - trade.exitedLots, trade.lastPnl), premiumGain(trade.legs, trade.lots - trade.exitedLots, trade.peakPnl)) } : {}),
+        ...(cfg.experiments[trade.id] ? { experimentExit: experimentExitFor(cfg.experiments[trade.id], now, premiumGain(trade.legs, trade.lots - trade.exitedLots, trade.lastPnl), premiumGain(trade.legs, trade.lots - trade.exitedLots, trade.peakPnl), premiumGain(trade.legs, trade.lots - trade.exitedLots, charges) ?? 0) } : {}),
       };
     });
 
@@ -1234,7 +1269,8 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
   // V2.3 central validation engine on auto-pilot entries: radar buys by their options verdict, paper experiments by their
   // own evidence. VALIDATION_GATE=ENFORCE blocks any entry whose strategy is not VALIDATED + APPROVED; LABEL only logs.
   const validationBlock = async (source: string, symbol: string, kind: "STRATEGY" | "EXPERIMENT"): Promise<string | null> => {
-    // TODAY only relaxes what the radar shows: auto-pilot stays as strict as under ENFORCE.
+    // TODAY (owner, 2026-12-23): paper auto-pilot buys the options shown Ready - today's profit decides, not past tests.
+    if (validationGateMode() === "TODAY" && kind === "STRATEGY") return null;
     if (validationGateMode() !== "ENFORCE" && validationGateMode() !== "TODAY") return null;
     const v = kind === "STRATEGY"
       ? optionsValidation({
@@ -1264,7 +1300,9 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
 
   // Proven for this user's holding period (trader type), per scope - a 5-day edge says nothing about a same-day scalp.
   const horizonDays = horizonForTraderType(user.traderType);
-  const allowedStrategies = env.autoPilot.requireProvenEdge ? await getProvenStrategies(horizonDays) : null;
+  // TODAY mode: the setup's own profit today replaces the past verdicts, as on the screen.
+  const todayMode = validationGateMode() === "TODAY";
+  const allowedStrategies = env.autoPilot.requireProvenEdge && !todayMode ? await getProvenStrategies(horizonDays) : null;
 
   // Use the user's own per-user scan (the one their radar page runs), not peekRadarSummary()'s shared scan:
   // that view never showed short-hold setups as QUALIFIED. Reused for AUTO_PILOT_SCAN_MAX_AGE_MS - see there.
@@ -1273,9 +1311,11 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
   // symbols every minute for nothing put the feed ~13s behind (2 Nov), every price read stale and safe mode blocked
   // all buying. Closes above don't need the radar and keep running every pass.
   // Types auto-pilot may buy above their risk tier (AUTO_PILOT_TIER_EXCEPTIONS) get auto-pilot's own scan.
-  const ownScan = hasAutoPilotTierException(user.traderType);
+  const ownScan = !todayMode && hasAutoPilotTierException(user.traderType);
   const computed = cfg.mode === "COMPUTED";
-  const personal = computed && canBuy && !buyingPaused && mayBuyAnything(allowedStrategies, cfg.symbols)
+  // TODAY mode reads the list the user's own screen shows, built from the shared scan: no full scan per account.
+  const shared = todayMode && computed && canBuy && !buyingPaused && radarService.peekRadarSummary() ? await radarService.getRadarSummary().catch(() => null) : null;
+  const personal = todayMode ? (shared ? await radarService.personalizeSummary(shared, user.id, { ownScan: true }).catch(() => null) : null) : computed && canBuy && !buyingPaused && mayBuyAnything(allowedStrategies, cfg.symbols)
     ? await radarService.getRadarSummary(user.id, { maxAgeMs: AUTO_PILOT_SCAN_MAX_AGE_MS, autoPilot: ownScan }).catch(() => null)
     : null;
   let seen = recentQualified.get(user.id);
@@ -1288,11 +1328,13 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
       !opp.legs?.length ||
       !opp.legs.some((l) => Boolean(l.quoteTimestamp)) ||
       readyQuotesCheck(opp.legs, now, { maxAgeMs: QUOTE_FRESHNESS_MS.autoExecution, syncMs: QUOTE_FRESHNESS_MS.multiLegSync }).ok;
-    if (isBuyableState(opp.recommendationState, opp.status) && hasHoldEdge(opp.holdingOutlook) && quotesFreshForExec) {
+    const buyable = todayMode ? opp.recommendationState === "QUALIFIED" && opp.status === "READY" : isBuyableState(opp.recommendationState, opp.status);
+    if (buyable && hasHoldEdge(opp.holdingOutlook) && quotesFreshForExec) {
       seen.set(`${opp.underlyingSymbol.toUpperCase()}|${opp.strategy}`, { symbol: opp.underlyingSymbol, strategy: opp.strategy, maxLoss: opp.maxLoss, maxProfit: opp.maxProfit, prediction: opp.prediction ? { direction: opp.prediction.direction, probabilityUp: opp.prediction.probabilityUp } : null, targetPnl: opp.exitPlan?.targetPnl ?? null, roundTripCost: opp.legs?.length ? roundTripCost(opp.legs, estimateTransactionCost(opp.legs, opp.legs[0]?.lotSize ?? 1)) : null, liquidity: legLiquidity(opp.legs), at: now });
     }
   }
-  // Buy anything seen QUALIFIED in the last RECENT_QUALIFIED_MS, not only what is QUALIFIED this exact pass.
+  // Buy anything seen QUALIFIED in the last RECENT_QUALIFIED_MS, not only what is QUALIFIED this exact pass. TODAY mode: only what is Ready now.
+  if (todayMode) for (const [key, item] of seen) if (item.at !== now) seen.delete(key);
   const qualified = candidatesFromRecent(seen, now);
 
   // The user's watchlist only prioritises which qualifying setups are taken first - it never lowers the bar.
@@ -1336,6 +1378,15 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
     entriesToday,
   });
   const managed = new Set(cfg.managedIds);
+  // The user's own trades: closed when their plan says exit. Kept out of auto-pilot's caps and its day's loss limit.
+  const ownIds = new Set<string>();
+  for (const trade of open) {
+    const reason = managed.has(trade.id) || cfg.experiments[trade.id] ? null : ownTradeExit(trade);
+    if (!reason) continue;
+    ownIds.add(trade.id);
+    plan.closes.push(trade.id);
+    plan.closeReasons[trade.id] = reason;
+  }
   let closed = 0;
   let bought = 0;
 
@@ -1348,7 +1399,7 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
       if (key) blocked[key] = reentryBlockedUntil(result.realizedPnl, now);
       const experiment = cfg.experiments[id];
       if (experiment?.name === "INDICATOR") blocked[`${experiment.symbol}|INDICATOR`] = now + INDICATOR_COOLDOWN_MS;
-      dayRealized += result.realizedPnl ?? 0;
+      if (!ownIds.has(id)) dayRealized += result.realizedPnl ?? 0;
       managed.delete(id);
       closed += 1;
       logger.info({ userId: user.id, tradeId: id, reason: plan.closeReasons[id] }, "Auto-pilot closed a paper position");
@@ -1531,7 +1582,7 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
 
   // Auto-watch what it would buy once READY (only when this pass scanned the radar - no scan, no change).
   let watch = cfg.watch;
-  if (personal) {
+  if (personal && !todayMode) {
     const nowOpen = await trackedTradeRepository.findOpenByUser(user.id);
     const heldKeys = new Set(nowOpen.map((trade) => `${trade.underlyingSymbol.toUpperCase()}|${trade.strategy}`));
     const signalCtx = { allowedStrategies, horizonDays };
@@ -1573,7 +1624,7 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
       rides ? "the midday-momentum experiment (every half hour 11:30-14:00 when the day is 0.3%+ from its open and still moving; books +50%, then can buy again)" : null,
     ].filter(Boolean);
     const reason = computed
-      ? `Auto-pilot is watching ${symbol} for ${parts.length ? parts.join(" and ") : "any setup proven for your trading type"} - it buys as soon as one qualifies. Every other strategy lost money or was unproven in the backtest at this hold, so it is not bought even on a strong up or down day.`
+      ? `Auto-pilot is watching ${symbol} for ${[...(todayMode ? ["any option that turns Ready"] : []), ...parts].join(" and ") || "any setup proven for your trading type"} - it buys as soon as one qualifies.${todayMode ? "" : " Every other strategy lost money or was unproven in the backtest at this hold, so it is not bought even on a strong up or down day."}`
       : `Auto-pilot (indicators only) is watching ${symbol}: it buys the ATM call when the 5-minute indicator score reaches +${INDICATOR_ENTRY_SCORE}, the put at -${INDICATOR_ENTRY_SCORE} (09:45-14:30); book +${INDICATOR_BOOK_GAIN * 100}%, stop -${INDICATOR_STOP_LOSS * 100}%, out by 15:15.`;
     const id = await watchlistService.addForAutoPilot(user.id, symbol, "", reason).catch((err) => {
       logger.warn({ err, userId: user.id, symbol }, "Auto-watch market add failed");

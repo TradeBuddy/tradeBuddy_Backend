@@ -14,8 +14,8 @@ import { tradingStatus, type EvidenceSummary, type EvidenceType, type TradingSta
  *                     Today no strategy is actionable, so ENFORCE stops every READY and every auto-pilot entry - an
  *                     owner decision, which is why it is not the default.
  *   TODAY           - owner decision 2026-12-15: past evidence does not hold a setup; it may be READY only while it is in
- *                     profit after charges TODAY (todayGate.ts). Evidence is still labelled. Not validation: auto-pilot
- *                     and BUY messages stay as strict as under ENFORCE.
+ *                     profit after charges TODAY (todayGate.ts). Evidence is still labelled. Not validation. Paper
+ *                     auto-pilot buys these Ready options too (owner, 2026-12-23); BUY messages stay as strict as ENFORCE.
  *   OFF             - no labels (pre-V2.3 behaviour).
  */
 export type ValidationGateMode = "OFF" | "LABEL" | "TODAY" | "ENFORCE";

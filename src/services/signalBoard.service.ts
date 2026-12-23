@@ -2,6 +2,7 @@ import { env } from "../config/env.js";
 import * as radarService from "./radar.service.js";
 import type { TraderType } from "@prisma/client";
 import { getAllProvenStrategies, hasAnyVerdict, horizonForTraderType, TRADER_TYPE_HORIZON, validationRunStatus } from "./strategyEvidence.service.js";
+import { validationGateMode } from "./validationGate.js";
 import { getCurrentTick } from "./market.service.js";
 import { keyForUnderlyingSymbol } from "./instrumentRegistry.js";
 import { strategyBias } from "./strategyCatalog.js";
@@ -67,7 +68,8 @@ export async function getSignalBoard(symbols: string[] = DEFAULT_BOARD_SYMBOLS, 
   const [radar, all, verdictsStored] = await Promise.all([radarService.getRadarSummary(), getAllProvenStrategies(), hasAnyVerdict().catch(() => false)]);
   const sorted = (set: Set<string> | undefined) => [...(set ?? [])].sort();
   const forHorizon = all.get(horizonDays) ?? { INDEX: new Set<string>(), STOCK: new Set<string>() };
-  const proven = env.autoPilot.requireProvenEdge ? forHorizon : null;
+  const needsProof = env.autoPilot.requireProvenEdge && validationGateMode() !== "TODAY";
+  const proven = needsProof ? forHorizon : null;
   const marketTrend = liveTrend("NIFTY", now);
 
   const out: SignalBoardSymbol[] = [];
@@ -119,7 +121,7 @@ export async function getSignalBoard(symbols: string[] = DEFAULT_BOARD_SYMBOLS, 
     asOf: new Date(now).toISOString(),
     radarData: radar.dataStatus ?? (radar.isMarketOpen ? "LIVE" : "MARKET_CLOSED"),
     marketTrend,
-    checksOn: { provenEdge: env.autoPilot.requireProvenEdge, trend: env.autoPilot.requireTrend, radarAndIndicators: indicatorGateOn() },
+    checksOn: { provenEdge: needsProof, trend: env.autoPilot.requireTrend, radarAndIndicators: indicatorGateOn() },
     traderType,
     horizonDays,
     verdictsStored,

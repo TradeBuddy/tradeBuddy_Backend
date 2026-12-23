@@ -1,12 +1,13 @@
-import type { User } from "@prisma/client";
+import type { TrackedTrade, User } from "@prisma/client";
 import * as userRepository from "../repositories/user.repository.js";
 import * as trackedTradeRepository from "../repositories/trackedTrade.repository.js";
 import * as watchlistRepository from "../repositories/watchlist.repository.js";
 import { getPnlDashboard, listLockedTrades } from "./trackedTrade.service.js";
-import { dailyLossLimit, readConfig, withAutoPilotLevels } from "./autoPilot.service.js";
+import { dailyLossLimit, mayCloseOwnTrade, readConfig, withAutoPilotLevels } from "./autoPilot.service.js";
 import * as watchlistService from "./watchlist.service.js";
 import { getProvenStrategies, horizonForTraderType } from "./strategyEvidence.service.js";
 import * as activity from "./activity.service.js";
+import { validationGateMode } from "./validationGate.js";
 import type { ListTradesQuery } from "../models/trackedTrade.model.js";
 
 /**
@@ -119,9 +120,12 @@ export function splitResults(results: TradeResult[]) {
   };
 }
 
-function autoPilotOf(user: Pick<User, "tradeAlertPrefs">) {
+function autoPilotOf(user: Pick<User, "tradeAlertPrefs">, open: TrackedTrade[]) {
   const cfg = readConfig(user);
-  return { enabled: cfg.enabled, maxPositions: Number.isFinite(cfg.maxPositions) ? cfg.maxPositions : null, managed: cfg.managedIds.length };
+  // Its own trades plus the user's own ones it will close when their plan says exit.
+  const ids = new Set(cfg.managedIds);
+  const managed = cfg.enabled ? open.filter((trade) => ids.has(trade.id) || mayCloseOwnTrade(trade)).length : 0;
+  return { enabled: cfg.enabled, maxPositions: Number.isFinite(cfg.maxPositions) ? cfg.maxPositions : null, managed };
 }
 
 /** Trades entered before `since` - left out of a period view, but always counted and reported, never dropped silently. */
@@ -175,7 +179,7 @@ async function cardFor(user: User, now: number, since: Date | null = null, exclu
     createdAt: user.createdAt.toISOString(),
     active: activity.isActive(user.id, now),
     lastSeenAt,
-    autoPilot: autoPilotOf(user),
+    autoPilot: autoPilotOf(user, allOpen),
     realizedPnl: round(pnl?.realized.total ?? 0),
     unrealizedPnl: pnl?.openEstimated.total === null || pnl?.openEstimated.total === undefined ? null : round(pnl.openEstimated.total),
     wins: pnl?.realized.wins ?? 0,
@@ -300,6 +304,8 @@ export interface AdminUserDetail extends AdminUserCard {
     /** COMPUTED (the app's own analysis) or INDICATOR (indicators only). */
     mode: "COMPUTED" | "INDICATOR";
     horizonDays: number;
+    /** Options shown Ready today are bought, whatever the past verdicts say (VALIDATION_GATE=TODAY). */
+    buysReadyToday: boolean;
     /** Strategies proven for this account's holding period, per market. */
     proven: { INDEX: string[]; STOCK: string[] };
     symbols: string[] | null;
@@ -349,6 +355,7 @@ export async function getUserDetail(userId: string): Promise<AdminUserDetail | n
       enabled: cfg.enabled,
       mode: cfg.mode,
       horizonDays,
+      buysReadyToday: validationGateMode() === "TODAY",
       proven: { INDEX: [...(proven?.INDEX ?? [])].sort(), STOCK: [...(proven?.STOCK ?? [])].sort() },
       symbols: cfg.symbols ? [...cfg.symbols] : null,
       managedIds: cfg.managedIds,

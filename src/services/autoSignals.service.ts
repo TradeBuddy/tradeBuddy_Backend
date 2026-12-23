@@ -11,7 +11,7 @@ import { blackScholes } from "../utils/blackScholes.js";
 import { modelPricingInputs } from "./pricingInputs.js";
 import { sttSellPercent } from "./executionModel.js";
 import {
-  GAP_FADE_EXIT_AT, INDICATOR_BOOK_GAIN, INDICATOR_ONE_LOSING_TRY, INDICATOR_STOP_LOSS, MOMENTUM_BOOK_GAIN, MOMENTUM_CHECKPOINTS, MOMENTUM_GUARDS, MOMENTUM_LOCK_ARM, MOMENTUM_LOCK_GIVEBACK,
+  GAP_FADE_EXIT_AT, INDICATOR_BOOK_GAIN, INDICATOR_ONE_LOSING_TRY, INDICATOR_STOP_LOSS, MOMENTUM_BOOK_GAIN, MOMENTUM_CHECKPOINTS, MOMENTUM_GUARDS, MOMENTUM_KEEP_ARM, MOMENTUM_KEEP,
   MOMENTUM_ENTRY_DELAY, MOMENTUM_ENTRY_WINDOW, MOMENTUM_MIN_MOVE, MOMENTUM_PREDICTION_MAX_AGE_MS, gapFadeSignal, indicatorGuardBlock, indicatorSuggestion, intradayIndicatorRead, istMinutes,
   middayMomentumSignal, momentumCheckpoint, momentumGuardBlock, todaysFiveMinuteCloses,
 } from "./autoPilot.service.js";
@@ -49,7 +49,7 @@ export interface AutoSignalContract {
   tradingName: string;
   /** Do not pay more than this (premium + MAX_CHASE): above it the reward : risk is worse than shown. */
   maxBuyPrice: number;
-  /** Momentum's gain lock: once the option reaches this, exit if it falls 25% from its highest. Null for other signals. */
+  /** Momentum's gain lock: once the option reaches this, exit when less than 70% of its best profit is left. Null for other signals. */
   trailFrom: number | null;
   /** Today is this index's own expiry day: the card warns not to buy today's expiring contract instead. */
   todayIsExpiry: boolean;
@@ -148,7 +148,7 @@ const atm = (symbol: string, spot: number | null) => (spot ? Math.round(spot / (
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const isBuy = (s: AutoSignal) => s.action === "BUY_CALL" || s.action === "BUY_PUT";
 
-export const MOMENTUM_PLAN = `Buy the ATM option, 1 lot. Book at +${MOMENTUM_BOOK_GAIN * 100}% on the option; once it is up ${MOMENTUM_LOCK_ARM * 100}%, sell if it falls ${MOMENTUM_LOCK_GIVEBACK * 100}% from its best; stop if the index gives back half the day's move (index stop shown); out by 15:15.`;
+export const MOMENTUM_PLAN = `Buy the ATM option, 1 lot. Book at +${MOMENTUM_BOOK_GAIN * 100}% on the option; once it is up ${MOMENTUM_KEEP_ARM * 100}%, sell when less than ${MOMENTUM_KEEP * 100}% of its best profit is left; stop if the index gives back half the day's move (index stop shown); out by 15:15.`;
 export const GAP_FADE_PLAN = "Buy the ATM option against the gap, 1 lot. Stop if the index goes past the opening high / low (index stop shown); out by 15:15.";
 export const INDICATOR_PLAN = `Buy the ATM option, 1 lot. Book at +${INDICATOR_BOOK_GAIN * 100}%, stop at -${INDICATOR_STOP_LOSS * 100}% on the option, out by 15:15.`;
 
@@ -263,7 +263,7 @@ export async function contractFor(symbol: string, experiment: Experiment, option
     const ddMon = new Date(`${day}T00:00:00Z`).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" }).toUpperCase();
     return {
       instrumentKey: leg.instrumentKey, tradingName: `${symbol} ${ddMon} ${leg.strike} ${optionType}`, maxBuyPrice: r2(premium * (1 + MAX_CHASE)),
-      trailFrom: experiment === "MIDDAY_MOMENTUM" ? r2(premium * (1 + MOMENTUM_LOCK_ARM)) : null, todayIsExpiry,
+      trailFrom: experiment === "MIDDAY_MOMENTUM" ? r2(premium * (1 + MOMENTUM_KEEP_ARM)) : null, todayIsExpiry,
       label: `${symbol} ${leg.strike} ${optionType} · ${new Date(`${day}T00:00:00Z`).toLocaleDateString("en-IN", { day: "2-digit", month: "short", timeZone: "UTC" })} expiry`,
       strike: leg.strike, optionType, expiry: day, premium, bid: leg.bid, ask: leg.ask, lotSize: leg.lotSize, costPerLot: Math.round(premium * leg.lotSize),
       ...premiumLevels(experiment, premium), quoteAt: leg.quoteTimestamp ?? null, iv: leg.iv ?? null, delta: leg.delta ?? null,

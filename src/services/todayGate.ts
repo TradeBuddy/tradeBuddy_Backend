@@ -14,7 +14,7 @@ import { datedRates, type Exchange, type Product } from "./chargeSchedule.js";
  * (bid for a buy, ask for a sell) leaves a profit after charges. When the profit goes, READY goes. Each day starts afresh.
  *
  * This is NOT validation: a move that already happened says nothing certain about the next one, and the rule itself has
- * not been backtested. Auto-pilot does not act on it (validationGate.ts).
+ * not been backtested. Paper auto-pilot buys on it (autoPilot.service.ts).
  * The day's entries are kept in a small file (startTodayStore), so a restart during market hours carries on from them.
  */
 export interface BookQuote { bid: number | null; ask: number | null }

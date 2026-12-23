@@ -29,7 +29,7 @@ import {
 
 export const LIFECYCLE_PROFILE = "OPTIONS_AUTOPILOT";
 /** Strategy versions of the auto-pilot experiments; bump when an entry/exit rule changes (approval is per version). */
-export const AUTOPILOT_STRATEGY_VERSIONS: Readonly<Record<string, number>> = Object.freeze({ GAP_FADE: 1, MIDDAY_MOMENTUM: 1, INDICATOR: 1 });
+export const AUTOPILOT_STRATEGY_VERSIONS: Readonly<Record<string, number>> = Object.freeze({ GAP_FADE: 1, MIDDAY_MOMENTUM: 2, INDICATOR: 1 });
 const LOOKBACK_MS = 60 * 86_400_000;
 
 export const strategyKeyOf = (source: string) => `${source}@v${AUTOPILOT_STRATEGY_VERSIONS[source] ?? 1}`;

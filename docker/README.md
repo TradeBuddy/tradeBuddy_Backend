@@ -51,6 +51,7 @@ git pull && docker compose up -d --build  # deploy a new version (backend restar
    The panel container already gzips API answers; the host nginx passes them through as they are.
 
 The backend runs with `NODE_ENV=production` (JSON logs at info level) whatever the backend `.env` says; quiet mode
-switches it to development so sign-up codes go to the log. Container logs are capped at 5 x 50 MB per service.
+switches it to development so sign-up codes go to the log. With `WHATSAPP_WEB_ENABLED=false`,
+production refuses sign-up codes (nothing can send them): put `NODE_ENV=development` in docker/.env until WhatsApp is linked. Container logs are capped at 5 x 50 MB per service.
 
 Undo / reset the database: `docker compose down` keeps data; `docker compose down -v` deletes the `pgdata` volume.

@@ -964,7 +964,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
         // "Already bought today's signal?" lists what was Ready today. Setups built on a user's own shares stay private.
         if (status === "READY" && !isResearchOnlyStrategy(opp.legs) && !opp.legs.some((leg) => leg.existingPosition)) {
           recordReady({
-            kind: "OPTION", symbol, label: STRATEGY_LABELS[opp.strategy] ?? opp.strategy, legs: optionTodayLegs(opp.legs), link: `/opportunity/${encodeURIComponent(symbol)}/${opp.strategy}`,
+            symbol, label: STRATEGY_LABELS[opp.strategy] ?? opp.strategy, legs: optionTodayLegs(opp.legs), link: `/opportunity/${encodeURIComponent(symbol)}/${opp.strategy}`,
             contract: `${opp.legs.map((leg) => (leg.optionType === "EQ" ? `${leg.action} shares` : `${leg.action} ${leg.strike} ${leg.optionType}`)).join(" + ")} · ${String(opp.legs[0]?.expiry ?? "").slice(0, 10)}`,
           }, now);
         }

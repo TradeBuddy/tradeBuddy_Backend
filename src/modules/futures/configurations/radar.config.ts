@@ -232,7 +232,7 @@ export const radarConfigSchema = z.object({
   /** A high-impact market event within this many hours blocks new entries (spec §34). */
   eventWindowHours: z.number().min(0).max(72).default(2),
   risk: z.object({
-    /** Futures auto-pilot sizing only; the Radar uses each user's own Preferences setting (userRiskPct). */
+    /** Fallback sizing; the Radar uses each user's own setting (userRiskPct), the auto-pilot the practice account's (paper config). */
     riskPerTradePct: z.number().positive().max(5).default(0.25),
     maximumLotsPerTrade: z.number().int().positive().default(1),
     stressAtrMultiple: z.number().positive().default(3),

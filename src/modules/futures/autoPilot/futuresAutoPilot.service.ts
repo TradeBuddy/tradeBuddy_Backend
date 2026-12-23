@@ -17,13 +17,15 @@ import type { FuturesPrediction } from "../types/radar.types.js";
  * Futures paper auto-pilot. PAPER ONLY: every order goes through futuresPaper.service (the user's separate Futures
  * paper account) and nothing here can reach a broker.
  *
- * For users who switched it on (User.tradeAlertPrefs.futuresAutoPilotEnabled), each market-data cycle it:
- *  - enters each live Futures Radar signal (a SIGNAL row, i.e. READY: a validated and permitted strategy) once, with a
+ * It is on for users who switched Auto trading on (tradeAlertPrefs.autoPilotEnabled), unless they set the futures switch
+ * (futuresAutoPilotEnabled) themselves - that one then decides. Each market-data cycle it:
+ *  - enters each live Futures Radar signal (a SIGNAL row, i.e. READY) once, with a
  *    MARKET order when the price is inside the signal's entry zone and before its entry window ends. Its stop is the
  *    signal's stop and its target the one the signal is scored on (exit policy, default T2);
  *    RESEARCH setups (strategy not validated yet) only if the user also opted into those, labelled as research.
- *  - sizes with the same rules the radar card shows (eligibilityOf): your risk budget, margin, open-position and
- *    daily / weekly loss limits, one position per correlated group. Zero lots = no trade (never "minimum one lot").
+ *  - sizes from the practice account's own money and limits (paper config: risk per trade, margin, open positions, daily /
+ *    weekly loss), one position per correlated group. Not from the user's real capital: a futures lot rarely fits that,
+ *    so nothing was ever traded (owner, 2026-12-23). Zero lots = no trade (never "minimum one lot").
  *  - exits: stop / target / intraday square-off / expiry are done by the paper monitor; this adds the time exit at the
  *    signal's deadline for swing and positional trades.
  * One try per signal per user: the order's clientOrderId is `auto-<signal id>`, so a retry can never double-buy.
@@ -39,7 +41,7 @@ export interface FuturesAutoPilotPrefs {
 
 export function readPrefs(raw: unknown): FuturesAutoPilotPrefs {
   const p = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  return { enabled: p.futuresAutoPilotEnabled === true, includeResearch: p.futuresAutoPilotResearch === true };
+  return { enabled: typeof p.futuresAutoPilotEnabled === "boolean" ? p.futuresAutoPilotEnabled : p.autoPilotEnabled === true, includeResearch: p.futuresAutoPilotResearch === true };
 }
 
 export interface EntryInput {
@@ -84,12 +86,18 @@ const n = (v: Prisma.Decimal | number | null | undefined) => (v === null || v ==
 /** Last skip reason per user + signal, for the status panel (memory only - it's a hint, not a record). */
 const lastSkip = new Map<string, { at: string; reason: string }>();
 
+/** The practice account's money and risk per trade; a user without an account yet gets the default one on the first order. */
+async function practiceSizing(userId: string, cfg: PaperConfig): Promise<{ capital: number; riskPct: number }> {
+  const account = await prisma.futuresPaperAccount.findUnique({ where: { userId }, select: { startingCapital: true } });
+  return { capital: account ? Number(account.startingCapital) : cfg.defaultCapital, riskPct: cfg.riskPerTradePct };
+}
+
 async function enabledUsers() {
   const rows = await prisma.user.findMany({
-    where: { tradeAlertPrefs: { path: ["futuresAutoPilotEnabled"], equals: true } },
-    select: { id: true, accountCapital: true, tradeAlertPrefs: true },
+    where: { OR: [{ tradeAlertPrefs: { path: ["futuresAutoPilotEnabled"], equals: true } }, { tradeAlertPrefs: { path: ["autoPilotEnabled"], equals: true } }] },
+    select: { id: true, tradeAlertPrefs: true },
   });
-  return rows.map((u) => ({ id: u.id, capital: u.accountCapital === null ? null : Number(u.accountCapital), prefs: readPrefs(u.tradeAlertPrefs) }));
+  return rows.map((u) => ({ id: u.id, prefs: readPrefs(u.tradeAlertPrefs) })).filter((u) => u.prefs.enabled);
 }
 
 export async function runFuturesAutoPilot(now = Date.now()): Promise<{ entered: number; skipped: number; timeExits: number }> {
@@ -126,7 +134,7 @@ export async function runFuturesAutoPilot(now = Date.now()): Promise<{ entered: 
   });
   if (signals.length === 0) return out;
   const radar = (await getActive<RadarConfig>(RADAR_CONFIG_KEY)).payload;
-  const paperCfg = (await getActive<PaperConfig>(PAPER_CONFIG_KEY).catch(() => null))?.payload ?? null;
+  const paperCfg = (await getActive<PaperConfig>(PAPER_CONFIG_KEY)).payload;
   const signalCfg = (await getActive<SignalsConfig>(SIGNALS_CONFIG_KEY).catch(() => null))?.payload ?? null;
   const quotes = new Map<string, Awaited<ReturnType<typeof getQuoteByKey>>>();
   const quoteOf = async (key: string) => {
@@ -135,6 +143,7 @@ export async function runFuturesAutoPilot(now = Date.now()): Promise<{ entered: 
   };
 
   for (const user of users) {
+    const sizing = await practiceSizing(user.id, paperCfg);
     for (const s of signals) {
       if (s.track === "RESEARCH" && !user.prefs.includeResearch) continue;
       const clientOrderId = `${AUTO_PREFIX}${s.id}`;
@@ -152,7 +161,7 @@ export async function runFuturesAutoPilot(now = Date.now()): Promise<{ entered: 
         const pnl = await paper.paperPnlWindows(user.id, now).catch(() => null);
         const payload = s.payload as unknown as FuturesPrediction;
         const eligibility = eligibilityOf({ ...payload, signal: s.signal as FuturesPrediction["signal"] }, {
-          capital: user.capital, riskPct: radar.risk.riskPerTradePct, paper: paperCfg, killSwitch: radar.risk.killSwitch, openPositions, todayPnl: pnl?.today ?? null, weekPnl: pnl?.week ?? null,
+          capital: sizing.capital, riskPct: sizing.riskPct, paper: paperCfg, killSwitch: radar.risk.killSwitch, openPositions, todayPnl: pnl?.today ?? null, weekPnl: pnl?.week ?? null,
         });
         const lots = eligibility.permittedLots ?? 0;
         if (lots < 1) { skip(eligibility.reasons.join("; ") || "no lots fit your limits"); continue; }
@@ -172,9 +181,9 @@ export async function runFuturesAutoPilot(now = Date.now()): Promise<{ entered: 
 // --- user settings + status -----------------------------------------------------------------------------------------
 
 export async function getStatus(userId: string) {
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { tradeAlertPrefs: true, accountCapital: true } });
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { tradeAlertPrefs: true } });
   const prefs = readPrefs(user?.tradeAlertPrefs);
-  const radar = (await getActive<RadarConfig>(RADAR_CONFIG_KEY)).payload;
+  const sizing = await practiceSizing(userId, (await getActive<PaperConfig>(PAPER_CONFIG_KEY)).payload);
   const orders = await prisma.futuresPaperOrder.findMany({ where: { userId, clientOrderId: { startsWith: AUTO_PREFIX } }, orderBy: { createdAt: "desc" }, take: 30 });
   const tracks = new Map((await prisma.futuresPrediction.findMany({ where: { id: { in: orders.map((o) => o.predictionId).filter((x): x is string => !!x) } }, select: { id: true, track: true, profile: true } })).map((p) => [p.id, p]));
   const positions = new Map((await prisma.futuresPaperPosition.findMany({ where: { id: { in: orders.map((o) => o.positionId).filter((x): x is string => !!x) } }, select: { id: true, status: true, exitReason: true, realizedPnl: true } })).map((p) => [p.id, p]));
@@ -182,8 +191,8 @@ export async function getStatus(userId: string) {
   return {
     ...prefs,
     paperOnly: true as const,
-    capital: user?.accountCapital === null || user?.accountCapital === undefined ? null : Number(user.accountCapital),
-    riskPerTradePct: radar.risk.riskPerTradePct,
+    capital: sizing.capital,
+    riskPerTradePct: sizing.riskPct,
     trades: orders.map((o) => {
       const pos = o.positionId ? positions.get(o.positionId) : undefined;
       const pred = o.predictionId ? tracks.get(o.predictionId) : undefined;

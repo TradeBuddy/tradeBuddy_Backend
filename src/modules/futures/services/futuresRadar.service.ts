@@ -28,7 +28,6 @@ import { dataStatusOf, sessionStatus } from "./futuresSession.service.js";
 import { recountReadiness } from "../strategies/engine.js";
 import type { ContractInfo, Eligibility, EntryTiming } from "../types/radar.types.js";
 import { futuresBuyGate } from "../../../services/signalQuality.js";
-import { recordReady } from "../../../services/todaySignals.js";
 import { validationGateMode } from "../../../services/validationGate.js";
 import { sectorOf } from "../../../services/sector.service.js";
 import { sessionFor } from "../../../services/exchangeCalendar.js";
@@ -400,15 +399,7 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
           coverageOk: (prediction.technicalScore.coverage ?? 100) >= cfg.scoringPolicy.minimumCoverage,
         });
         prediction.contractInfo = contractInfoOf(quote, session.tradable, rolloverPct, now);
-        const shown = applyStability(`${underlying}:${profile}`, aiChecked(sessionAware(prediction, profile, signalCfg, now), now), cfg, now);
-        next.set(`${underlying}:${profile}`, shown);
-        const side = shown.classification.direction;
-        if (session.tradable && shown.classification.status === "READY" && (side === "BUY" || side === "SELL")) {
-          recordReady({
-            kind: "FUTURE", symbol: underlying, label: `${profile[0]}${profile.slice(1).toLowerCase()} ${side}`, contract: shown.contract, target: shown.targets[0]?.level ?? null, stop: shown.stopLoss, link: `/futures/radar/${profile}/${encodeURIComponent(underlying)}`,
-            legs: [{ key: quote.instrumentKey, action: side, entry: (side === "BUY" ? quote.ask : quote.bid) ?? quote.ltp, lotSize: quote.lotSize, product: "FUTURE", exchange: quote.instrumentKey.startsWith("BSE") ? "BSE" : "NSE" }],
-          }, now);
-        }
+        next.set(`${underlying}:${profile}`, applyStability(`${underlying}:${profile}`, aiChecked(sessionAware(prediction, profile, signalCfg, now), now), cfg, now));
       }
       } catch (error) {
         failed++;
@@ -599,8 +590,8 @@ export function applyBuyGate<T extends Pick<FuturesPrediction, "classification">
 
 /**
  * The share of capital one futures trade may risk on the Radar: the user's own "Max risk per trade" from Preferences
- * (0.1-5%, 1% when unset) - the same setting the Options Radar uses. Auto-pilot, which trades without the user
- * confirming, stays on the platform's risk.riskPerTradePct.
+ * (0.1-5%, 1% when unset) - the same setting the Options Radar uses. The auto-pilot trades practice
+ * money and is sized from that account instead (futuresAutoPilot.service.ts).
  */
 export const userRiskPct = (pct: number | null | undefined) => (pct && Number.isFinite(pct) && pct > 0 ? Math.min(pct, 5) : 1);
 

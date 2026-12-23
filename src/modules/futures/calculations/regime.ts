@@ -120,6 +120,17 @@ export function marketToday(trend: MarketTrend | null, changePct: number | null 
   return { ...trend, direction: changePct >= TODAY_FLAT_PCT ? 1 : changePct <= -TODAY_FLAT_PCT ? -1 : 0, todayPct: changePct };
 }
 
+/**
+ * For setups held for days: an UP daily trend stops blocking a SELL once the market has turned - it is falling today and
+ * already below its 21-day average (EMA21 / EMA50 take weeks to cross). Swing SELLs taken against the UP trend did not
+ * lose in the long replay (126 trades, about break-even). A DOWN trend keeps blocking BUYs: that was not tested.
+ */
+export function marketTurned(trend: MarketTrend | null, changePct: number | null | undefined): MarketTrend | null {
+  if (!trend || trend.direction !== 1 || typeof changePct !== "number" || !Number.isFinite(changePct)) return trend;
+  const now = trend.close * (1 + changePct / 100);
+  return changePct <= -TODAY_FLAT_PCT && now < trend.ema21 ? { ...trend, direction: 0 } : trend;
+}
+
 /** Market regime labels (Futures V5 Phase 6) - a description of conditions, never a signal on its own. */
 export type MarketRegimeLabel = "BULL_TREND" | "BEAR_TREND" | "SIDEWAYS" | "HIGH_VOLATILITY" | "LOW_VOLATILITY" | "TREND_EXHAUSTION" | "REGIME_TRANSITION";
 

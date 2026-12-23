@@ -12,7 +12,7 @@ import type { FuturesPrediction } from "../types/radar.types.js";
 import { RADAR_CONFIG_KEY, radarConfig, type RadarConfig } from "../configurations/radar.config.js";
 import { buildFeatures } from "../strategies/features.js";
 import { evaluateFutures } from "../strategies/engine.js";
-import { breadthOf, marketRegime, marketToday, marketTrendOf, marketTrendSeries, type MarketRegimeRead } from "../calculations/regime.js";
+import { breadthOf, marketRegime, marketToday, marketTurned, marketTrendOf, marketTrendSeries, type MarketRegimeRead } from "../calculations/regime.js";
 import { gapProfile } from "../calculations/expectancy.js";
 import { rankOpportunities } from "../calculations/opportunityRank.js";
 import { aiReview, headlinesFor, type AiReviewDto } from "../../../services/aiSignalReview.service.js";
@@ -380,7 +380,7 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
         // Owner decision 2026-12-23, after seeing that every futures style lost money on past data: futures go by today's
         // live checks alone. Neither past results nor today's profit so far holds them back, and intraday is read against the market's move today.
         const today = liveOnly ? () => ({ ok: true, detail: "All live checks passed", live: true }) : null;
-        const market = liveOnly && profile === "INTRADAY" && marketTrend ? marketToday(marketTrend, benchQuote?.quote.changePct) : marketTrend;
+        const market = liveOnly && marketTrend ? (profile === "INTRADAY" ? marketToday : marketTurned)(marketTrend, benchQuote?.quote.changePct) : marketTrend;
         const prediction = evaluateFutures(features, cfg, { now, todayCheck: today, tradingDaysToExpiry: tradingDaysToExpiry(quote.expiry, now), contractSuitability, evidence, marketTrend: market, vix, regime, gap: gapProfile(daily), calendar, vixChange5d: vix5, options: segment === "INDEX" ? await optionsContextFor(underlying, now).catch(() => null) : null });
         // Read-only: the prediction engine's latest read for this underlying (kept fresh by the options Radar's scans).
         const read = getLatestPrediction(underlying, ENGINE_PREDICTION_MAX_AGE_MS, now);

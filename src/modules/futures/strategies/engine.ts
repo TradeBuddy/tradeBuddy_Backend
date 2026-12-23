@@ -208,7 +208,10 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
   const dataChecks: Array<[string, ReasonCode]> = [["Fresh futures quote", "STALE_QUOTE"], ["Enough closed-bar history", "INSUFFICIENT_HISTORY"], ["ATR available", "NO_ATR"], ["Spot/futures basis available", "NO_BASIS"], ["Valid contract (lot size, tick size)", "INVALID_CONTRACT"]];
   for (const [n, code] of dataChecks) { const c = byName(n); if (c?.passed === false) why(code, `${n}: ${c.detail}`); }
   const preliminaryCandidateSide = !buyStrategy && !sellStrategy ? null : !sellStrategy || (buyStrategy && buy.score >= sell.score) ? "BUY" : "SELL";
-  const coverage = preliminaryCandidateSide === "BUY" ? buy.maxAchievable : preliminaryCandidateSide === "SELL" ? sell.maxAchievable : Math.max(buy.maxAchievable, sell.maxAchievable);
+  // An index has no volume of its own: for it that factor doesn't apply, it isn't missing data. Counting it as missing kept
+  // every index future at 85% coverage, below the 90% READY needs - so none could ever be READY.
+  const notApplicable = f.segment === "INDEX" && buy.factors.some((x) => x.factor === "volume" && x.score === null) ? cfg.weights.volume : 0;
+  const coverage = notApplicable + (preliminaryCandidateSide === "BUY" ? buy.maxAchievable : preliminaryCandidateSide === "SELL" ? sell.maxAchievable : Math.max(buy.maxAchievable, sell.maxAchievable));
   const coverageMin = Math.max(60, policy.minimumCoverage);
   const coverageCap = maxStatusForCoverage(coverage);
   if (coverage < coverageMin || coverageCap === "DATA_UNAVAILABLE") {

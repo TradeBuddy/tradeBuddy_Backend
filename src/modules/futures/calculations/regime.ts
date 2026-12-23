@@ -91,7 +91,9 @@ export function volatilityRegime(daily: Bar[], window = 100): { regime: Volatili
  * EMA50, DOWN when both are below, otherwise SIDEWAYS (0). In the Jan-Nov 2026 replay, setups taken AGAINST this trend
  * lost in every profile (Swing PF 0.63, Intraday 0.66, Positional 0.50, n = 2,268) - research, 30 Nov 2026.
  */
-export interface MarketTrend { benchmark: string; direction: 1 | -1 | 0; close: number; ema21: number; ema50: number; asOf: number }
+export interface MarketTrend { benchmark: string; direction: 1 | -1 | 0; close: number; ema21: number; ema50: number; asOf: number;
+  /** Set when `direction` is the benchmark's move today (%) instead of its daily trend (marketToday). */
+  todayPct?: number }
 
 /** Per daily bar: the market trend known once that bar has closed (index j uses bars 0..j only - no look-ahead). */
 export function marketTrendSeries(daily: Bar[], benchmark: string): Array<MarketTrend | null> {
@@ -108,6 +110,14 @@ export function marketTrendSeries(daily: Bar[], benchmark: string): Array<Market
 /** The market trend from closed daily bars (null = not enough history). */
 export function marketTrendOf(daily: Bar[], benchmark: string): MarketTrend | null {
   return marketTrendSeries(daily, benchmark).at(-1) ?? null;
+}
+
+/** A smaller move than this (%) today is no direction. */
+const TODAY_FLAT_PCT = 0.1;
+/** The market judged by its own move today: for intraday setups, which are out before the daily trend matters. */
+export function marketToday(trend: MarketTrend | null, changePct: number | null | undefined): MarketTrend | null {
+  if (!trend || typeof changePct !== "number" || !Number.isFinite(changePct)) return trend;
+  return { ...trend, direction: changePct >= TODAY_FLAT_PCT ? 1 : changePct <= -TODAY_FLAT_PCT ? -1 : 0, todayPct: changePct };
 }
 
 /** Market regime labels (Futures V5 Phase 6) - a description of conditions, never a signal on its own. */

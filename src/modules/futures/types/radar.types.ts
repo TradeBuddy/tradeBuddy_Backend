@@ -18,7 +18,8 @@ export type ReasonCode =
   | "INSUFFICIENT_VALIDATION" | "STRATEGY_NOT_VALIDATED" | "TODAY_IN_PROFIT" | "TODAY_NOT_IN_PROFIT" | "VALIDATED" | "ALL_CHECKS_PASSED" | "RESEARCH_REPLAY_ONLY" | "MARGIN_NOT_CHECKED" | "EXPIRY_UNKNOWN"
   | "MARKET_SESSION_CLOSED" | "INTRADAY_CUTOFF" | "ENTRY_CUTOFF" | "AWAITING_CONFIRMATION" | "RISK_KILL_SWITCH" | "INVALID_CONTRACT" | "NEUTRAL_BIAS"
   | "AGAINST_MARKET_TREND" | "PROFILE_PAUSED" | "EVENT_IN_HOLDING_WINDOW" | "VIX_RISING" | "STRATEGY_NOT_PERMITTED"
-  | "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL" | "EXPIRY_UNSUITABLE";
+  | "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL" | "EXPIRY_UNSUITABLE"
+  | "AI_SAYS_WAIT" | "AI_SAYS_AVOID";
 
 export interface Classification {
   direction: Direction;
@@ -335,6 +336,8 @@ export interface FuturesPrediction {
   buyGate?: { allowed: boolean; reasons: Array<{ code: "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL"; message: string }>; minimumCapital: number | null } | null;
   /** The candidate strategy's validation record for any status (READY uses `backtest` as the gate). */
   validationEvidence?: BacktestEvidence | null;
+  /** AI second check (aiSignalReview.service.ts); absent when off or not answered yet. */
+  aiReview?: import("../../../services/aiSignalReview.service.js").AiReviewDto;
   /** V2.3 central validation engine: trading status of the candidate strategy (validationGate.ts). */
   centralValidation?: import("../../../services/validationGate.js").RecommendationValidation;
   /** Spec §18 separate risk assessments (set per request). */

@@ -300,7 +300,7 @@ export const env = {
     /**
      * Central validation gate on live recommendations: ENFORCE (default since V2.4) | TODAY | LABEL | OFF - see validationGate.ts.
      * ENFORCE: no unvalidated strategy is actionable (READY, BUY alert, auto-pilot radar buy). Rollback: LABEL.
-     * TODAY: past evidence does not hold a setup; READY only while it is in profit after charges today (todayGate.ts).
+     * TODAY: past evidence does not hold a setup; READY only while it is in profit after charges today (options, todayGate.ts) or once every live check passes (futures).
      */
     gateMode: optionalEnv("VALIDATION_GATE", "ENFORCE"),
     /**
@@ -435,12 +435,12 @@ export const env = {
 
   // QuantPilot.AI (Phase 5) - explains already-computed opportunities and
   // answers grounded follow-up questions about them in plain English via
-  // OpenAI (see llmProvider.service.ts). Optional: the server starts fine
-  // without a key, but the adapter throws a clear error if a request comes
-  // in before one is configured.
+  // OpenAI (see llmProvider.service.ts). The key and model are set in Admin >
+  // AI settings (aiSettings.service.ts); these are only used while no key is
+  // saved there.
   openai: {
     apiKey: optionalEnv("OPENAI_API_KEY", ""),
-    model: optionalEnv("OPENAI_MODEL", "gpt-4o"),
+    model: optionalEnv("OPENAI_MODEL", "gpt-4o-mini"),
   },
 
   // Strategy-engine safety rules. Freshness limits are per data type - an

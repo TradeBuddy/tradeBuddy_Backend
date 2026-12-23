@@ -54,6 +54,8 @@ export interface RankedOpportunityDto {
   decay?: { travelledFraction: number; spotAtVersion: number; expectedMoveAtVersion: number | null } | null;
   /** Why it's held at WATCH/PAUSED (conflicts, unconfirmed direction change, event). */
   heldBack?: string[];
+  /** AI second check (aiSignalReview.service.ts); absent when off or not answered yet. */
+  aiReview?: import("../services/aiSignalReview.service.js").AiReviewDto;
   /** OPTIONS_PLAYBOOK=ON: this setup fits a trade type's tested rule (strategyPlaybook.ts). */
   bestFit?: import("../services/strategyPlaybook.js").BestFitDto | null;
   /** C1 (signalQuality): BUY = may be offered as a trade; RESEARCH = multi-leg, research / advanced view only (no buy action). */

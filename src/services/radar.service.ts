@@ -31,7 +31,8 @@ import * as trackedTradeRepository from "../repositories/trackedTrade.repository
 import { STRATEGY_CATALOG, STRATEGY_LABELS, strategyBias } from "./strategyCatalog.js";
 import { assignClusters, selectBestAdvice } from "./advice.service.js";
 import { applyBestFit } from "./strategyPlaybook.js";
-import { optionTodayKey, resetToday } from "./todayGate.js";
+import { optionTodayKey, optionTodayLegs, resetToday } from "./todayGate.js";
+import { recordReady } from "./todaySignals.js";
 import { decayThreshold, edgeGateBlocks, isResearchOnlyStrategy } from "./signalQuality.js";
 import { getProvenStrategies, horizonForTraderType, scopeOf, type ProvenStrategies } from "./strategyEvidence.service.js";
 import { evaluateSafeMode, getSafeModePolicy } from "./safeMode.service.js";
@@ -960,6 +961,14 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
           persistPrediction(nextState, opp, regime, result.prediction, now);
         }
 
+        // "Already bought today's signal?" lists what was Ready today. Setups built on a user's own shares stay private.
+        if (status === "READY" && !isResearchOnlyStrategy(opp.legs) && !opp.legs.some((leg) => leg.existingPosition)) {
+          recordReady({
+            kind: "OPTION", symbol, label: STRATEGY_LABELS[opp.strategy] ?? opp.strategy, legs: optionTodayLegs(opp.legs), link: `/opportunity/${encodeURIComponent(symbol)}/${opp.strategy}`,
+            contract: `${opp.legs.map((leg) => (leg.optionType === "EQ" ? `${leg.action} shares` : `${leg.action} ${leg.strike} ${leg.optionType}`)).join(" + ")} · ${String(opp.legs[0]?.expiry ?? "").slice(0, 10)}`,
+          }, now);
+        }
+
         const riskClass = STRATEGY_CATALOG[opp.strategy]?.riskTier ?? "MODERATE";
         const riskOrder = { CONSERVATIVE: 0, MODERATE: 1, AGGRESSIVE: 2 } as const;
         if (user && (opp.score < user.minConfidence || riskOrder[riskClass] > riskOrder[user.maxRisk])) continue;
@@ -1006,6 +1015,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
           dataTimestamp: regime.dataQuality?.dataTimestamp ?? null,
           decay: decay === null ? null : { travelledFraction: decay, spotAtVersion, expectedMoveAtVersion },
           heldBack: confirmingReady ? [...(opp.heldBack ?? []), "Confirming entry conditions across scans for at least 15 seconds"] : opp.heldBack,
+          ...(opp.aiReview ? { aiReview: opp.aiReview } : {}),
           decision: result.decision?.decision,
           recommendationState: displayedState(status, opp.recommendationState, confirmingReady),
           confidenceLevels: opp.confidenceLevels,

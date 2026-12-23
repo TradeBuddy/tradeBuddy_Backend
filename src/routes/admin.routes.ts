@@ -1,11 +1,13 @@
 import { Router } from "express";
 import * as adminController from "../controllers/admin.controller.js";
 import * as whatsappAdmin from "../controllers/whatsappAdmin.controller.js";
+import * as aiAdmin from "../controllers/aiAdmin.controller.js";
 import * as autoPilotLifecycle from "../controllers/autoPilotLifecycle.controller.js";
 import { authMiddleware } from "../middleware/auth.middleware.js";
 import { adminMiddleware } from "../middleware/admin.middleware.js";
 import { validate } from "../middleware/validation.middleware.js";
 import { applyFeatureWeightSchema, runBacktestSchema, runIndicatorValidationSchema, runOiValidationSchema, setSafeModeSchema, updateStrategyConfigSchema, validateStrategiesSchema } from "../models/adminConfig.model.js";
+import { updateAiSettingsSchema } from "../services/aiSettings.service.js";
 import { listSnapshotsQuerySchema, updateSnapshotOutcomeSchema } from "../models/opportunitySnapshot.model.js";
 
 const router = Router();
@@ -33,6 +35,12 @@ router.get("/analytics/performance", adminController.getPerformanceMetrics);
 router.get("/whatsapp", whatsappAdmin.getWhatsAppStatus);
 router.post("/whatsapp/restart", whatsappAdmin.restartWhatsApp);
 router.post("/whatsapp/relink", whatsappAdmin.relinkWhatsApp);
+
+// AI: key, model and what it may do to a signal (aiSettings.service.ts). The key is never returned.
+router.get("/ai", aiAdmin.getAi);
+router.put("/ai", validate(updateAiSettingsSchema), aiAdmin.saveAi);
+router.delete("/ai/key", aiAdmin.deleteAiKey);
+router.post("/ai/test", aiAdmin.testAi);
 
 // Live user-management panel (admin CCTV).
 router.get("/users/live", adminController.getLiveUsers);

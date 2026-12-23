@@ -64,10 +64,11 @@ export const radarConfigSchema = z.object({
    * IST "HH:MM" per profile (null = none): a setup scanned at or after this can't be READY that day. Swing 14:00 - a
    * signal on the last hourly bars fills at the close or next morning's open and takes the overnight gap before the
    * setup can work; in the Jan-Nov 2026 replay those entries lost in both halves of the year (research, 30 Nov 2026).
-   * Intraday has its own issue cutoff in the signals config.
+   * Intraday 14:00 (2026-12-23) - in the long-history replay later entries did worst in both periods (PF 0.19-0.71 against
+   * 0.64-0.81 for the whole day); it also has its own issue cutoff in the signals config.
    */
   entryCutoffIst: z.object({ INTRADAY: z.string().regex(/^\d{2}:\d{2}$/).nullable(), SWING: z.string().regex(/^\d{2}:\d{2}$/).nullable(), POSITIONAL: z.string().regex(/^\d{2}:\d{2}$/).nullable() })
-    .default({ INTRADAY: null, SWING: "14:00", POSITIONAL: null }),
+    .default({ INTRADAY: "14:00", SWING: "14:00", POSITIONAL: null }),
   watchScore: z.number().min(0).max(100).default(65),
   /**
    * No setup against the broad market's daily trend (benchmark close + EMA21 vs EMA50): a BUY while the market trend is

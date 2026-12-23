@@ -113,7 +113,8 @@ export interface EngineContext {
   /** Historical replay may surface unvalidated candidates to simulate them; this never enables a live order. */
   researchReplay?: boolean;
   /** VALIDATION_GATE=TODAY (live radar only): is this candidate in profit after charges today? Replaces the evidence gate. */
-  todayCheck?: ((strategyId: string, side: Side) => { ok: boolean; detail: string }) | null;
+  /** `live`: no profit check at all - passing the live checks is enough (the live radar, VALIDATION_GATE=TODAY). */
+  todayCheck?: ((strategyId: string, side: Side) => { ok: boolean; detail: string; live?: boolean }) | null;
   /** The broad market's daily trend (benchmark from `marketTrendFilter`). Undefined = not supplied (check skipped);
    *  null = supplied but unavailable (check unknown, not failed). */
   marketTrend?: MarketTrend | null;
@@ -290,7 +291,8 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
     const word = (d: number) => (d === 1 ? "up" : d === -1 ? "down" : "sideways");
     const against = mt ? mt.direction === (candidate.side === "BUY" ? -1 : 1) : null;
     check(MARKET_TREND_CHECK, against === null ? null : !against, mt
-      ? `${mt.benchmark} daily trend ${word(mt.direction)} (close ${mt.close.toFixed(0)}, EMA21 ${mt.ema21.toFixed(0)}, EMA50 ${mt.ema50.toFixed(0)})${against ? ` - a ${candidate.side} goes against it` : ""}`
+      ? mt.todayPct !== undefined ? `${mt.benchmark} ${word(mt.direction)} today (${mt.todayPct >= 0 ? "+" : ""}${mt.todayPct.toFixed(2)}%)${against ? ` - a ${candidate.side} goes against it` : ""}`
+      : `${mt.benchmark} daily trend ${word(mt.direction)} (close ${mt.close.toFixed(0)}, EMA21 ${mt.ema21.toFixed(0)}, EMA50 ${mt.ema50.toFixed(0)})${against ? ` - a ${candidate.side} goes against it` : ""}`
       : `${mtf.benchmark} daily trend unavailable`);
   }
 
@@ -298,7 +300,7 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
   let research = false;
   /** A paused style is still analysed (and research is paper tracked) but never READY. Replays simulate it regardless. */
   const todayGate = !ctx.researchReplay && ctx.todayCheck ? ctx.todayCheck : null;
-  let todayResult: { ok: boolean; detail: string } | null = null;
+  let todayResult: { ok: boolean; detail: string; live?: boolean } | null = null;
   const paused = !ctx.researchReplay && !todayGate && (cfg.pausedProfiles ?? []).includes(f.profile);
   /**
    * Research (automatic forward paper tracking): the configured focus combinations, plus every strategy whose lifecycle
@@ -340,7 +342,8 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
             todayResult = todayGate(c.strategy.id, c.side);
             research = !todayResult.ok && inFocus(c, backtest);
             status = todayResult.ok ? "READY" : "WATCH";
-            why(todayResult.ok ? "TODAY_IN_PROFIT" : "TODAY_NOT_IN_PROFIT", `Today: ${todayResult.detail}`);
+            if (todayResult.live) why("ALL_CHECKS_PASSED", todayResult.detail);
+            else why(todayResult.ok ? "TODAY_IN_PROFIT" : "TODAY_NOT_IN_PROFIT", `Today: ${todayResult.detail}`);
           }
           else if (!paused && notPermitted(c)) { status = "WATCH"; research = inFocus(c, backtest); why("STRATEGY_NOT_PERMITTED", `${c.strategy.id} ${c.side} (${f.profile.toLowerCase()}) is not enabled for recommendations - research / investigation only`); }
           else if (paused) { status = "WATCH"; research = true; why("PROFILE_PAUSED", `${f.profile.toLowerCase()} suggestions are paused - this style lost money in past testing; paper tracked only`); }
@@ -400,7 +403,7 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
     if (!byName("Net reward-to-risk after charges")) add("rr", "Valid entry, stop-loss and targets", "RISK", null, plan ? "plan built" : "no trade plan - no candidate strategy, or ATR / basis missing");
     if (paused) add("paused", "Trading style not paused", "RISK", false, `${f.profile.toLowerCase()} suggestions are paused - this style lost money in past testing`);
     const ev = candidateEvidence;
-    if (todayResult) add("today", "In profit today after charges", "VALIDATION", todayResult.ok, todayResult.detail);
+    if (todayResult && !todayResult.live) add("today", "In profit today after charges", "VALIDATION", todayResult.ok, todayResult.detail);
     else if (ev) add("validation", "Strategy historically validated", "VALIDATION", ev.passed, ev.detail);
     const failing = items.find((i) => i.passed === false);
     const nextStep = status === "READY" ? null

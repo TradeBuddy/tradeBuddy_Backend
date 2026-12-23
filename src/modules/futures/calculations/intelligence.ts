@@ -101,7 +101,7 @@ export function marketIntelligence(i: IntelInput): MarketIntelligence {
   if (stock) {
     const mt = i.marketTrend;
     if (!mt) c.push(unavailable("market", "Market direction", 10, "NIFTY trend not available"));
-    else c.push({ key: "market", label: "Market direction", max: 10, bull: mt.direction === 1 ? 10 : 0, bear: mt.direction === -1 ? 10 : 0, available: true, detail: `${mt.benchmark} daily trend ${mt.direction === 1 ? "up" : mt.direction === -1 ? "down" : "sideways"}` });
+    else c.push({ key: "market", label: "Market direction", max: 10, bull: mt.direction === 1 ? 10 : 0, bear: mt.direction === -1 ? 10 : 0, available: true, detail: `${mt.benchmark} ${mt.todayPct === undefined ? "daily trend" : "today"} ${mt.direction === 1 ? "up" : mt.direction === -1 ? "down" : "sideways"}` });
     const s = i.sector;
     if (!s) c.push(unavailable("sector", "Sector performance", 10, "no sector read for this contract"));
     else c.push({ key: "sector", label: "Sector performance", max: 10, bull: s.direction === "UP" ? r1(10 * Math.max(0.5, s.breadth)) : 0, bear: s.direction === "DOWN" ? r1(10 * Math.max(0.5, 1 - s.breadth)) : 0, available: true, detail: `${s.name} ${s.direction.toLowerCase()} today, breadth ${(s.breadth * 100).toFixed(0)}% up` });

@@ -4,7 +4,10 @@ import { prisma } from "../config/database.js";
 import { env } from "../config/env.js";
 import { logger } from "../utils/logger.js";
 import { isIndianMarketOpen, istDateKey } from "../utils/marketHours.js";
-import { getCurrentTick } from "./market.service.js";
+import { getCurrentTick, isTickStale } from "./market.service.js";
+import { TODAY_QUOTE_MAX_AGE_MS } from "./todayGate.js";
+import { todayReadySignals } from "./todaySignals.js";
+import { getQuoteByKey } from "../modules/futures/services/futuresMarketData.service.js";
 import { isTradingDay } from "./exchangeCalendar.js";
 import { keyForUnderlyingSymbol } from "./instrumentRegistry.js";
 import * as connectionRepository from "../repositories/connection.repository.js";
@@ -495,6 +498,17 @@ export function reconcileLiveSignalsWithToday(signals: AutoSignal[], todayRows: 
   });
 }
 
+/** Bid / ask now; once the market is shut, the last price stands in. Null while the market is open and prices are old. */
+const readyQuote = async (key: string, kind: "OPTION" | "FUTURE") => {
+  const open = isIndianMarketOpen(new Date());
+  if (kind === "FUTURE") {
+    const q = await getQuoteByKey(key);
+    return !q || (open && !q.fresh) ? null : { bid: q.bid ?? (open ? null : q.ltp), ask: q.ask ?? (open ? null : q.ltp) };
+  }
+  const tick = getCurrentTick(key);
+  return !tick || (open && isTickStale(tick, TODAY_QUOTE_MAX_AGE_MS)) ? null : { bid: tick.bid ?? (open ? null : tick.ltp), ask: tick.ask ?? (open ? null : tick.ltp) };
+};
+
 /** Live checks (cached from the last pass, else computed now), today's logged signals with live P&L / exits, past days, and the record. */
 async function buildView(now: number) {
   const tradeDate = istDateKey(new Date(now));
@@ -543,7 +557,8 @@ async function buildView(now: number) {
     const held = enforce ? validationHold(validation) : todayHold(todayRows.find((r) => r.status === "OPEN" && r.symbol === sig.symbol && r.experiment === sig.experiment), validation.tradingStatus === "SUSPENDED");
     return validationLabel(validation) ? { ...sig, validation: validationLabel(validation)!, ...(held ? { notValidated: held } : {}) } : sig;
   });
-  return { asOf: data.asOf, minutesIst: data.minutesIst, nextChance: nextChance(istMinutes(now), tradeDate), nextCheck: nextCheckInfo(istMinutes(now), tradeDate), dataStatus: data.dataStatus, eventToday: data.eventToday, guide: MONEY_GUIDE, signals, todaySignals, pastSignals,
+  const todayReady = await todayReadySignals(readyQuote, now);
+  return { asOf: data.asOf, minutesIst: data.minutesIst, nextChance: nextChance(istMinutes(now), tradeDate), nextCheck: nextCheckInfo(istMinutes(now), tradeDate), dataStatus: data.dataStatus, eventToday: data.eventToday, guide: MONEY_GUIDE, signals, todaySignals, todayReady, pastSignals,
     record: { ...radarRecord(all, tradeDate), losingStreak: losingStreak(all), hidden: hiddenRecord(allRows.filter((row) => row.hidden && !row.experiment.startsWith("SHADOW_"))), basis: "Real option quotes from this log, 1 lot after charges - separate from the research numbers (model prices)" } };
 }
 

@@ -12,9 +12,10 @@ import type { FuturesPrediction } from "../types/radar.types.js";
 import { RADAR_CONFIG_KEY, radarConfig, type RadarConfig } from "../configurations/radar.config.js";
 import { buildFeatures } from "../strategies/features.js";
 import { evaluateFutures } from "../strategies/engine.js";
-import { breadthOf, marketRegime, marketTrendOf, marketTrendSeries, type MarketRegimeRead } from "../calculations/regime.js";
+import { breadthOf, marketRegime, marketToday, marketTrendOf, marketTrendSeries, type MarketRegimeRead } from "../calculations/regime.js";
 import { gapProfile } from "../calculations/expectancy.js";
 import { rankOpportunities } from "../calculations/opportunityRank.js";
+import { aiReview, headlinesFor, type AiReviewDto } from "../../../services/aiSignalReview.service.js";
 import { getRecentNews } from "../../../services/news.service.js";
 import { vixChange5d as vixChange5dOf, type CalendarEvent } from "../calculations/contextFilters.js";
 import { optionsContextFor, vixContext } from "./futuresOptionsContext.service.js";
@@ -27,7 +28,7 @@ import { dataStatusOf, sessionStatus } from "./futuresSession.service.js";
 import { recountReadiness } from "../strategies/engine.js";
 import type { ContractInfo, Eligibility, EntryTiming } from "../types/radar.types.js";
 import { futuresBuyGate } from "../../../services/signalQuality.js";
-import { futuresTodayKey, todayCheck } from "../../../services/todayGate.js";
+import { recordReady } from "../../../services/todaySignals.js";
 import { validationGateMode } from "../../../services/validationGate.js";
 import { sectorOf } from "../../../services/sector.service.js";
 import { sessionFor } from "../../../services/exchangeCalendar.js";
@@ -171,6 +172,43 @@ export function sessionAware(p: FuturesPrediction, profile: Profile, cfg: Signal
     rejectionReasons: [message, ...p.rejectionReasons],
     readiness: p.readiness ? { ...p.readiness, nextStep: `Waiting for: ${sessionItem.label} (${sessionItem.detail})` } : p.readiness,
     classification: { ...p.classification, status: "WATCH", reasonCodes: [code, ...p.classification.reasonCodes], reasons: [{ code, message }, ...p.classification.reasons] },
+  };
+}
+
+/** AI second check of a Ready / Watch setup during the session (aiSignalReview.service.ts). */
+function aiChecked(p: FuturesPrediction, now: number): FuturesPrediction {
+  const c = p.classification;
+  if (!p.session?.tradable || !c.candidateStrategyId || c.direction === "NEUTRAL" || (c.status !== "READY" && c.status !== "WATCH")) return p;
+  const headlines = headlinesFor(p.instrument, now);
+  const review = aiReview({
+    key: `FUTURES|${p.instrument}|${p.profile}|${c.candidateStrategyId}|${c.direction}`,
+    market: "FUTURES", underlying: p.instrument, strategy: c.candidateStrategyId, side: c.direction, ruleStatus: c.status, referencePrice: p.referencePrice,
+    newsAt: headlines[0]?.seenAt ?? null,
+    facts: () => ({
+      headlines: headlines.map(({ title, at }) => ({ title, at })),
+      style: p.profile, futuresPrice: p.referencePrice, spot: p.spotPrice, dayChangePercent: p.changePct, regime: p.marketRegime, openInterest: p.oiClassification,
+      supporting: p.supportingFactors, contradictory: p.contradictoryFactors, prediction: p.marketView.enginePrediction?.summary ?? null,
+      netRewardRisk: p.netRewardRisk, support: p.referenceLevels?.support ?? null, resistance: p.referenceLevels?.resistance ?? null, daysToExpiry: p.contractInfo?.tradingSessionsToExpiry ?? null,
+    }),
+  });
+  return review ? applyAiReview(p, review) : p;
+}
+
+/** Attaches the AI's verdict and, when it may decide, lowers the status: Ready -> Watch, Ready / Watch -> Avoid. Never raises it. */
+export function applyAiReview(p: FuturesPrediction, review: AiReviewDto): FuturesPrediction {
+  const c = p.classification;
+  const out = { ...p, aiReview: review };
+  if (!review.applied || review.verdict === "READY" || (c.status !== "READY" && c.status !== "WATCH")) return out;
+  const avoid = review.verdict === "AVOID";
+  if (!avoid && c.status === "WATCH") return out;
+  const code = avoid ? "AI_SAYS_AVOID" as const : "AI_SAYS_WAIT" as const;
+  const message = `AI check says ${avoid ? "avoid" : "wait"}: ${review.reason}`;
+  const item = { key: "ai", label: "AI check has no objection", group: "RISK" as const, passed: false, detail: review.reason };
+  return {
+    ...out, signal: FuturesSignal.NO_TRADE, positionDirection: null, status: avoid ? "REJECTED" : "WATCH",
+    rejectionReasons: [message, ...p.rejectionReasons],
+    readiness: p.readiness ? recountReadiness({ ...p.readiness, items: [...p.readiness.items, item], nextStep: `Waiting for: ${item.label} (${item.detail})` }) : p.readiness,
+    classification: { ...c, status: avoid ? "AVOID" : "WATCH", reasonCodes: [code, ...c.reasonCodes.filter((x) => x !== "TODAY_IN_PROFIT" && x !== "ALL_CHECKS_PASSED")], reasons: [{ code, message }, ...c.reasons] },
   };
 }
 
@@ -339,14 +377,12 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
         const features = buildFeatures({ underlying, segment, profile, bars, quote: analysisQuote, event, sector });
         if (!features) { skipped++; continue; }
         const evidence = await evidenceLookup(profile, cfg.evidenceGate, now);
-        const today = validationGateMode() === "TODAY" && session.tradable
-          ? (strategyId: string, side: "BUY" | "SELL") => todayCheck(
-              futuresTodayKey(underlying, profile, strategyId, side),
-              [{ key: quote.instrumentKey, action: side, entry: (side === "BUY" ? quote.ask : quote.bid) ?? NaN, lotSize: quote.lotSize, product: "FUTURE", exchange: quote.instrumentKey.startsWith("BSE") ? "BSE" : "NSE" }],
-              (key) => (key === quote.instrumentKey && quote.fresh ? quote : null),
-              now)
-          : null;
-        const prediction = evaluateFutures(features, cfg, { now, todayCheck: today, tradingDaysToExpiry: tradingDaysToExpiry(quote.expiry, now), contractSuitability, evidence, marketTrend, vix, regime, gap: gapProfile(daily), calendar, vixChange5d: vix5, options: segment === "INDEX" ? await optionsContextFor(underlying, now).catch(() => null) : null });
+        const liveOnly = validationGateMode() === "TODAY" && session.tradable;
+        // Owner decision 2026-12-23, after seeing that every futures style lost money on past data: futures go by today's
+        // live checks alone. Neither past results nor today's profit so far holds them back, and intraday is read against the market's move today.
+        const today = liveOnly ? () => ({ ok: true, detail: "All live checks passed", live: true }) : null;
+        const market = liveOnly && profile === "INTRADAY" && marketTrend ? marketToday(marketTrend, benchQuote?.quote.changePct) : marketTrend;
+        const prediction = evaluateFutures(features, cfg, { now, todayCheck: today, tradingDaysToExpiry: tradingDaysToExpiry(quote.expiry, now), contractSuitability, evidence, marketTrend: market, vix, regime, gap: gapProfile(daily), calendar, vixChange5d: vix5, options: segment === "INDEX" ? await optionsContextFor(underlying, now).catch(() => null) : null });
         // Read-only: the prediction engine's latest read for this underlying (kept fresh by the options Radar's scans).
         const read = getLatestPrediction(underlying, ENGINE_PREDICTION_MAX_AGE_MS, now);
         prediction.marketView.enginePrediction = read
@@ -364,7 +400,15 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
           coverageOk: (prediction.technicalScore.coverage ?? 100) >= cfg.scoringPolicy.minimumCoverage,
         });
         prediction.contractInfo = contractInfoOf(quote, session.tradable, rolloverPct, now);
-        next.set(`${underlying}:${profile}`, applyStability(`${underlying}:${profile}`, sessionAware(prediction, profile, signalCfg, now), cfg, now));
+        const shown = applyStability(`${underlying}:${profile}`, aiChecked(sessionAware(prediction, profile, signalCfg, now), now), cfg, now);
+        next.set(`${underlying}:${profile}`, shown);
+        const side = shown.classification.direction;
+        if (session.tradable && shown.classification.status === "READY" && (side === "BUY" || side === "SELL")) {
+          recordReady({
+            kind: "FUTURE", symbol: underlying, label: `${profile[0]}${profile.slice(1).toLowerCase()} ${side}`, contract: shown.contract, target: shown.targets[0]?.level ?? null, stop: shown.stopLoss, link: `/futures/radar/${profile}/${encodeURIComponent(underlying)}`,
+            legs: [{ key: quote.instrumentKey, action: side, entry: (side === "BUY" ? quote.ask : quote.bid) ?? quote.ltp, lotSize: quote.lotSize, product: "FUTURE", exchange: quote.instrumentKey.startsWith("BSE") ? "BSE" : "NSE" }],
+          }, now);
+        }
       }
       } catch (error) {
         failed++;

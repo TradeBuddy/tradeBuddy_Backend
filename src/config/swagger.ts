@@ -912,7 +912,7 @@ export const openApiDocument = {
         tags: ["Opportunities"],
         summary: "QuantPilot.AI plain-English explanation of one specific opportunity (Phase 5)",
         description:
-          "Re-evaluates the live opportunity list and asks QuantPilot.AI (OpenAI - see llmProvider.service.ts) to explain the matching strategy's already-computed numbers (never invents its own prices/strikes/max-loss/probabilities - see aiExplanation.service.ts's system prompt). Optionally answers a specific `question` about it. Requires OPENAI_API_KEY to be configured server-side.",
+          "Re-evaluates the live opportunity list and asks QuantPilot.AI (OpenAI - see llmProvider.service.ts) to explain the matching strategy's already-computed numbers (never invents its own prices/strikes/max-loss/probabilities - see aiExplanation.service.ts's system prompt). Optionally answers a specific `question` about it. Requires an AI key (Admin > AI settings).",
         security: [{ bearerAuth: [] }],
         parameters: [symbolParam()],
         requestBody: {
@@ -971,7 +971,7 @@ export const openApiDocument = {
         tags: ["Opportunities"],
         summary: "QuantPilot.AI conversational Q&A over live opportunities (PRD §24, §25, §32)",
         description:
-          "Re-evaluates the live opportunity list for `symbol` and answers a free-text `message` grounded only in that computed data (OpenAI - see llmProvider.service.ts). Stateless: pass prior turns back as `history` on each call for follow-up context - the server always re-fetches current opportunity data rather than trusting anything from earlier turns. Optionally narrow the grounding data to one `strategy` instead of the full ranked list. Requires OPENAI_API_KEY to be configured server-side.",
+          "Re-evaluates the live opportunity list for `symbol` and answers a free-text `message` grounded only in that computed data (OpenAI - see llmProvider.service.ts). Stateless: pass prior turns back as `history` on each call for follow-up context - the server always re-fetches current opportunity data rather than trusting anything from earlier turns. Optionally narrow the grounding data to one `strategy` instead of the full ranked list. Requires an AI key (Admin > AI settings).",
         security: [{ bearerAuth: [] }],
         requestBody: {
           required: true,

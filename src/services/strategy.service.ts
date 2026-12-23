@@ -31,6 +31,7 @@ import { getSafeModePolicy } from "./safeMode.service.js";
 import { getFeatureWeight } from "./featureWeights.service.js";
 import { getSectorRead } from "./sector.service.js";
 import { keyForUnderlyingSymbol, setKnownLevels } from "./instrumentRegistry.js";
+import { aiReview, headlinesFor } from "./aiSignalReview.service.js";
 import { getActiveNews, getRecentNews } from "./news.service.js";
 import { isCandidate, liveDirectionTracker } from "./directionTracker.service.js";
 import { assessSignals, opportunityQuality, radarDecision, type RejectionCategory, type SignalAssessmentDto } from "./signalAssessment.service.js";
@@ -1165,13 +1166,39 @@ export async function findOpportunity(
       if (validationHeld) heldBack.push(validationHeld);
       // VALIDATION_GATE=TODAY: once every live check passes the setup is followed on paper, and is READY only while
       // it is in profit after charges today.
-      if (validationGateMode() === "TODAY" && status === "READY" && heldBack.length === 0) {
+      const passedRules = status === "READY" && heldBack.length === 0;
+      if (validationGateMode() === "TODAY" && passedRules) {
         const today = todayCheck(optionTodayKey(underlyingSymbol, strategy), optionTodayLegs(legs), (key) => {
           const tick = getCurrentTick(key);
           return tick && !isTickStale(tick, TODAY_QUOTE_MAX_AGE_MS) ? tick : null;
         }, now.getTime());
         if (!today.ok) heldBack.push(`TODAY_NOT_IN_PROFIT: ${today.detail}`);
       }
+      // AI second check of what passed the live rules: it can hold a setup back, never push one forward.
+      const headlines = passedRules ? headlinesFor(underlyingSymbol, now.getTime()) : [];
+      const ai = passedRules
+        ? aiReview({
+            key: `OPTIONS|${underlyingSymbol}|${strategy}`,
+            market: "OPTIONS",
+            underlying: underlyingSymbol,
+            strategy,
+            side: lean,
+            ruleStatus: heldBack.length ? "WATCH" : "READY",
+            referencePrice: indicators.ltp,
+            newsAt: headlines[0]?.seenAt ?? null,
+            facts: () => ({
+              headlines: headlines.map(({ title, at }) => ({ title, at })),
+              spot: indicators.ltp, dayChangePercent: indicators.priceChangePercent, putCallRatio: indicators.putCallRatio, indiaVix: indicators.indiaVix,
+              marketState: marketState?.state, sentiment: regime.sentiment, support, resistance, broadMarketTrend: benchmarkTrend,
+              prediction: prediction ? { direction: prediction.direction, probabilityUp: prediction.probabilityUp, summary: prediction.summary } : null,
+              conflicts: signals?.conflicts ?? [], sectorMove: sector ? { sector: sector.sector, medianChangePercent: sector.medianChangePercent } : null,
+              eventBeforeExpiry: picked.eventRisk, expiry: picked.expiry,
+              legs: legs.map((leg) => ({ action: leg.action, type: leg.optionType, strike: leg.strike })),
+              netRewardRisk: payoff.riskRewardRatio, breakevens: payoff.breakevens,
+            }),
+          })
+        : null;
+      if (ai?.applied && ai.verdict !== "READY") heldBack.push(`AI check says ${ai.verdict === "AVOID" ? "avoid" : "wait"}: ${ai.reason}`);
       if (status === "READY" && heldBack.length) status = "WATCH";
 
       const invalidationLevels = invalidationLevelsFor(strategy, legs, payoff, supportResistance, prediction);
@@ -1230,6 +1257,7 @@ export async function findOpportunity(
         similarCases,
         quality: opportunityQuality({ payoff, riskCheck: accountRisk, similarCases }, indicators.ltp),
         heldBack: heldBack.length ? heldBack : undefined,
+        ...(ai ? { aiReview: ai } : {}),
         invalidationConditions,
         expiry: picked.expiry,
         recommendationState,

@@ -1181,6 +1181,43 @@ model AdminAuditLog {
   @@index([createdAt])
 }
 
+/// Singleton (id = 1): the AI key (AES-256-GCM, never returned by the API), model and what the AI may do (aiSettings.service.ts).
+model AiSettings {
+  id                Int      @id @default(1)
+  apiKeyEnc         String?
+  /// Last 4 characters of the key, to recognise it in the admin panel.
+  keyHint           String?
+  model             String?
+  /// OFF | SHOW | DECIDE
+  mode              String   @default("OFF")
+  refreshMinutes    Int      @default(15)
+  maxReviewsPerHour Int      @default(60)
+  updatedAt         DateTime @updatedAt
+}
+
+/// One AI second check of a setup (aiSignalReview.service.ts), kept so its verdicts can be compared with what followed.
+model AiSignalReview {
+  id             String   @id @default(cuid())
+  /// OPTIONS | FUTURES
+  market         String
+  underlying     String
+  strategy       String
+  side           String
+  /// Status the rules gave: READY | WATCH
+  ruleStatus     String
+  /// READY (no objection) | WATCH | AVOID
+  verdict        String
+  reason         String
+  /// True when the mode was DECIDE, i.e. the verdict could lower the status.
+  applied        Boolean
+  referencePrice Float?
+  model          String
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([underlying, createdAt])
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Futures module - prediction history and independent paper trading (docs/futures-engine). Additive only; nothing
 // here references or changes the options tables. Removable without touching Options.

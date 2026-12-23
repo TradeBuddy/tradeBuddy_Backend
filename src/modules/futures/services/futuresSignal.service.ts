@@ -306,12 +306,15 @@ export interface SignalFilters {
   minNetR?: number; maxNetR?: number; dataQuality?: "OK" | "ISSUE"; contractMonth?: string;
   /** SIGNAL (published, the default) or RESEARCH (automatic forward paper trades). */
   track?: "SIGNAL" | "RESEARCH";
+  /** Only signals whose result is final (past opportunities). */
+  ended?: "true";
 }
 
 export function whereOf(f: SignalFilters): Prisma.FuturesPredictionWhereInput {
   const ev: Prisma.FuturesSignalEvaluationWhereInput = {
     ...(f.entryStatus ? { entryStatus: f.entryStatus } : {}),
     ...(f.outcome ? { finalOutcome: f.outcome } : {}),
+    ...(f.ended ? { isFinal: true } : {}),
     ...(f.lifecycle ? { lifecycleStatus: f.lifecycle } : {}),
     ...(f.highestTarget !== undefined ? { highestTarget: f.highestTarget } : {}),
     ...(f.minNetR !== undefined || f.maxNetR !== undefined ? { netR: { ...(f.minNetR !== undefined ? { gte: f.minNetR } : {}), ...(f.maxNetR !== undefined ? { lte: f.maxNetR } : {}) } } : {}),

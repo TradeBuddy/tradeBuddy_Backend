@@ -226,6 +226,8 @@ export interface Eligibility {
   capital: number | null; riskBudget: number | null; riskPerLot: number | null; riskLots: number | null;
   marginPerLot: number | null; marginIsEstimate: boolean; marginLots: number | null; permittedLots: number | null;
   notionalPerLot: number | null; openPositions: number | null; maxOpenPositions: number | null;
+  /** Capital at which one lot fits both the risk per trade and the margin limit. */
+  capitalForOneLot?: number | null;
   /** Spec §19: capacity is separate from permission. Final execution-eligible lots are 0 unless every mandatory check passes. */
   marginAffordableLots?: number | null;
   riskAffordableLots?: number | null;
@@ -327,8 +329,8 @@ export interface FuturesPrediction {
   /** READY only, per user (Phase 11): where the price sits in the entry zone, or INSUFFICIENT_CAPITAL. Null otherwise. */
   entryTiming?: EntryTiming | null;
   /**
-   * Per user (signalQuality C2-C4): whether this may be shown as a trade to take. allowed=false keeps it as research
-   * (never READY) with the reasons: recommendations off, SELL off, or INSUFFICIENT_CAPITAL with the minimum capital.
+   * Per user (signalQuality C2-C4): whether this user may take it. Recommendations off / SELL off keep it at WATCH;
+   * INSUFFICIENT_CAPITAL leaves the status alone and says what capital one lot needs (minimumCapital).
    */
   buyGate?: { allowed: boolean; reasons: Array<{ code: "FUTURES_RECOMMENDATIONS_OFF" | "FUTURES_SELL_OFF" | "INSUFFICIENT_CAPITAL"; message: string }>; minimumCapital: number | null } | null;
   /** The candidate strategy's validation record for any status (READY uses `backtest` as the gate). */

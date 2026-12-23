@@ -280,7 +280,7 @@ export const env = {
     maxTickAgeSec: Number(optionalEnv("SQ_MAX_TICK_AGE_SEC", "120")),
     // C1 - Multi-leg Radar strategies: research / advanced only (no buy action).
     multiLegResearchOnly: optionalEnv("SQ_MULTI_LEG_RESEARCH_ONLY_ENABLED", "true") === "true",
-    // C2 / C3 / C4 - Futures: no recommendations at all; no SELL; INSUFFICIENT_CAPITAL below the minimum capital.
+    // C2 / C3 / C4 - Futures: no recommendations at all; no SELL; INSUFFICIENT_CAPITAL (a size note, not a hold) below the minimum capital.
     futuresHideRecommendations: optionalEnv("SQ_FUTURES_HIDE_RECOMMENDATIONS_ENABLED", "true") === "true",
     futuresHideSell: optionalEnv("SQ_FUTURES_HIDE_SELL_ENABLED", "true") === "true",
     futuresCapitalGate: optionalEnv("SQ_FUTURES_CAPITAL_GATE_ENABLED", "true") === "true",

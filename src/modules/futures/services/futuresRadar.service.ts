@@ -391,9 +391,9 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
  * signal stays, and when this user can't take it (capital not set, or one lot's planned risk above their budget) it's
  * marked blocked with the reason. Risk limits are never relaxed.
  */
-export function personalize(p: FuturesPrediction, capital: number | null, cfg: RadarConfig): FuturesPrediction {
+export function personalize(p: FuturesPrediction, capital: number | null, cfg: RadarConfig, riskPct: number = cfg.risk.riskPerTradePct): FuturesPrediction {
   if (p.signal === FuturesSignal.NO_TRADE || p.plannedRisk === null) return p;
-  const budget = capital !== null && capital > 0 ? (capital * cfg.risk.riskPerTradePct) / 100 : null;
+  const budget = capital !== null && capital > 0 ? (capital * riskPct) / 100 : null;
   const checks = [...p.riskChecks];
   if (budget === null) {
     const reason = "Set your trading capital in Preferences to size this trade";
@@ -402,7 +402,7 @@ export function personalize(p: FuturesPrediction, capital: number | null, cfg: R
   }
   const lots = Math.min(Math.floor(budget / p.plannedRisk), cfg.risk.maximumLotsPerTrade);
   if (lots < 1) {
-    const reason = `One lot's planned risk ₹${p.plannedRisk.toFixed(0)} is above your ${cfg.risk.riskPerTradePct}% risk budget ₹${budget.toFixed(0)}`;
+    const reason = `One lot's planned risk ₹${p.plannedRisk.toFixed(0)} is above your ${riskPct}% risk budget ₹${budget.toFixed(0)}`;
     checks.push({ check: "Position size", passed: false, detail: reason });
     return { ...p, eligibleLots: 0, personalBlock: reason, riskChecks: checks };
   }
@@ -517,7 +517,10 @@ export function eligibilityOf(p: FuturesPrediction, input: {
   const sizedLots = capital && riskLots !== null && caps.length ? Math.max(0, Math.min(...caps)) : 0;
   const permittedLots = sizedLots;
   const maxOpen = input.paper?.maximumOpenPositions ?? null;
-  const base = { capital, riskBudget, riskPerLot, riskLots, marginPerLot, marginIsEstimate: true, marginLots, permittedLots: permittedLots as number | null, notionalPerLot, openPositions: input.openPositions.length, maxOpenPositions: maxOpen };
+  // What one lot needs to fit both the risk setting and the share of capital that may go into margin.
+  const needs = [riskPerLot && input.riskPct > 0 ? riskPerLot / (input.riskPct / 100) : null, marginPerLot && input.paper ? marginPerLot / (input.paper.maximumMarginUtilisationPct / 100) : null].filter((x): x is number => x !== null);
+  const capitalForOneLot = needs.length ? Math.ceil(Math.max(...needs)) : null;
+  const base = { capital, capitalForOneLot, riskBudget, riskPerLot, riskLots, marginPerLot, marginIsEstimate: true, marginLots, permittedLots: permittedLots as number | null, notionalPerLot, openPositions: input.openPositions.length, maxOpenPositions: maxOpen };
   let blocked = false;
   if (p.signal === FuturesSignal.NO_TRADE) { blocked = true; reasons.push(`Not actionable: ${p.classification.status.replace(/_/g, " ").toLowerCase()}`); }
   if (input.killSwitch) { blocked = true; reasons.push("Risk kill switch is on"); }
@@ -539,9 +542,29 @@ export function eligibilityOf(p: FuturesPrediction, input: {
   return { status: "NOT_ASSESSED", reasons, ...base };
 }
 
+/**
+ * The per-user buy gate on a READY setup. Only a verdict on the SETUP (recommendations off, SELL off) holds it at WATCH.
+ * Too little (or no) saved capital says nothing about the setup: futures lots are large, so holding on it hid every READY
+ * from nearly every user. It stays READY, and the size (0 lots, capital needed) is carried by eligibility / buyGate.
+ */
+export function applyBuyGate<T extends Pick<FuturesPrediction, "classification">>(p: T, gate: FuturesPrediction["buyGate"]): T {
+  const holds = (gate?.reasons ?? []).filter((r) => r.code !== "INSUFFICIENT_CAPITAL");
+  if (!holds.length || p.classification.status !== "READY") return p;
+  return { ...p, classification: { ...p.classification, status: "WATCH", reasonCodes: [...p.classification.reasonCodes, ...holds.map((r) => r.code)], reasons: [...p.classification.reasons, ...holds] } };
+}
+
+/**
+ * The share of capital one futures trade may risk on the Radar: the user's own "Max risk per trade" from Preferences
+ * (0.1-5%, 1% when unset) - the same setting the Options Radar uses. Auto-pilot, which trades without the user
+ * confirming, stays on the platform's risk.riskPerTradePct.
+ */
+export const userRiskPct = (pct: number | null | undefined) => (pct && Number.isFinite(pct) && pct > 0 ? Math.min(pct, 5) : 1);
+
 export async function getRadar(userId: string, query: RadarQuery = {}) {
   const cfg = await config();
-  const capital = (await repo.findUserCapital(userId))?.accountCapital ?? null;
+  const user = await repo.findUserCapital(userId);
+  const capital = user?.accountCapital ?? null;
+  const riskPct = userRiskPct(user?.maxRiskPerTradePercent);
   const context = await radarContext();
   const paper = (await getActive<PaperConfig>(PAPER_CONFIG_KEY).catch(() => null))?.payload ?? null;
   const openRows = await prisma.futuresPaperPosition.findMany({ where: { userId, status: "OPEN" }, select: { underlying: true, direction: true, segment: true } }).catch(() => []);
@@ -553,7 +576,7 @@ export async function getRadar(userId: string, query: RadarQuery = {}) {
   const weekPnl = pnl?.week ?? null;
   const now = Date.now();
   const all = [...state.predictions.values()]
-    .map((p) => personalize(p, capital, cfg))
+    .map((p) => personalize(p, capital, cfg, riskPct))
     .map((p) => {
       const out = {
         ...p,
@@ -562,19 +585,16 @@ export async function getRadar(userId: string, query: RadarQuery = {}) {
         marginEstimatePerLot: paper && p.referencePrice ? Math.round((p.referencePrice * p.lotSize * paper.marginPercent[p.segment]) / 100) : null,
         tradingDaysToExpiry: tradingDaysToExpiry(p.expiry, now),
       };
-      const eligibility = eligibilityOf(out, { capital, riskPct: cfg.risk.riskPerTradePct, paper, openPositions, killSwitch: cfg.risk.killSwitch, todayPnl, weekPnl });
+      const eligibility = eligibilityOf(out, { capital, riskPct, paper, openPositions, killSwitch: cfg.risk.killSwitch, todayPnl, weekPnl });
       // Spec §13 #13 / #14: duplicate active setup and the user's capital limits join the readiness checklist.
       const extra = [
         { key: "duplicate", label: "No duplicate active setup", group: "RISK" as const, passed: !(out.activeSignal && out.activeSignal.strategyId === (out.strategyId ?? out.classification.candidateStrategyId) && out.activeSignal.signal === out.classification.direction), detail: out.activeSignal ? `active signal ${out.activeSignal.signal} ${out.activeSignal.strategyId} (${out.activeSignal.lifecycle.toLowerCase().replace(/_/g, " ")})` : "none" },
         { key: "capital", label: "Margin and risk limits (your capital)", group: "CAPITAL" as const, passed: eligibility.status === "BLOCKED" && out.signal !== FuturesSignal.NO_TRADE ? false : eligibility.status === "NOT_ASSESSED" && !capital ? null : eligibility.riskLots !== null ? eligibility.riskLots >= 1 : null, detail: eligibility.reasons[eligibility.reasons.length - 1] ?? "" },
       ];
       const readiness = out.readiness ? recountReadiness({ ...out.readiness, items: [...out.readiness.items.filter((i) => i.key !== "duplicate" && i.key !== "capital"), ...extra] }) : out.readiness;
-      // C2-C4: nothing on the Futures radar is offered as a trade while no strategy is validated; SELL never; and not
-      // below the capital one lot needs. A READY setup stays visible for research as WATCH with the reasons.
-      const buyGate = out.classification.direction === "NEUTRAL" ? null : futuresBuyGate({ side: out.classification.direction, riskPerLot: eligibility.riskPerLot, riskPct: cfg.risk.riskPerTradePct, capital });
-      const gated = buyGate && !buyGate.allowed && out.classification.status === "READY"
-        ? { ...out, classification: { ...out.classification, status: "WATCH" as const, reasonCodes: [...out.classification.reasonCodes, ...buyGate.reasons.map((r) => r.code)], reasons: [...out.classification.reasons, ...buyGate.reasons] } }
-        : out;
+      // C2 / C3 hold a READY at WATCH (validation modes other than TODAY); C4 (capital) only sizes it - see applyBuyGate.
+      const buyGate = out.classification.direction === "NEUTRAL" ? null : futuresBuyGate({ side: out.classification.direction, riskPerLot: eligibility.riskPerLot, riskPct, capital });
+      const gated = applyBuyGate(out, buyGate);
       const withAll = { ...gated, readiness, eligibility, buyGate, entryTiming: entryTimingOf(gated, eligibility) };
       return { ...withAll, rank: rankOf(withAll, cfg) };
     });
@@ -602,7 +622,7 @@ export async function getRadar(userId: string, query: RadarQuery = {}) {
   return {
     status: {
       lastRunAt: state.lastRunAt ? new Date(state.lastRunAt).toISOString() : null, lastError: state.lastError, evaluated: state.predictions.size, evaluationSeconds: cfg.evaluationSeconds,
-      capitalSet: capital !== null && capital > 0, riskPerTradePct: cfg.risk.riskPerTradePct, evidenceGate: cfg.evidenceGate,
+      capitalSet: capital !== null && capital > 0, riskPerTradePct: riskPct, evidenceGate: cfg.evidenceGate,
       ...(await radarSummary(cfg, items, scope)),
       market: await marketStatus(),
       overview: overviewOf(scope, context.active.size, cfg),
@@ -610,7 +630,7 @@ export async function getRadar(userId: string, query: RadarQuery = {}) {
     items,
     // Across every contract and style (not just this table's filters): validated vs research vs top-5 monitor.
     ranking: rankOpportunities(all.filter((p) => p.referencePrice !== null).map((p) => ({ instrument: p.instrument, profile: p.profile, contract: p.contract, expiry: p.expiry, segment: p.segment, lotSize: p.lotSize, referencePrice: p.referencePrice as number, classStatus: p.classification.status, classDirection: p.classification.direction, expectancy: p.expectancy })), {
-      cfg, capital, riskPct: cfg.risk.riskPerTradePct,
+      cfg, capital, riskPct,
       marginPercent: paper?.marginPercent ?? { INDEX: 12, STOCK: 20 }, maxMarginUtilisationPct: paper?.maximumMarginUtilisationPct ?? 50, maxLotsPerTrade: paper?.maximumLotsPerTrade ?? 1,
     }),
   };

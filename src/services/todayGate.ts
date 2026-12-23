@@ -11,11 +11,9 @@ import { datedRates, type Exchange, type Product } from "./chargeSchedule.js";
  * (bid for a buy, ask for a sell) leaves a profit after charges. When the profit goes, READY goes. Each day starts afresh.
  *
  * This is NOT validation: a move that already happened says nothing certain about the next one, and the rule itself has
- * not been backtested. Every READY it allows carries TODAY_NOTE, and auto-pilot does not act on it (validationGate.ts).
+ * not been backtested. Auto-pilot does not act on it (validationGate.ts).
  * In memory only: after a restart a setup is followed again from the next scan.
  */
-export const TODAY_NOTE = "Based on today's result only";
-
 export interface BookQuote { bid: number | null; ask: number | null }
 export interface TodayLeg { key: string; action: "BUY" | "SELL"; entry: number; lotSize: number; product: Product | "EQUITY"; exchange: Exchange; existing?: boolean }
 export interface TodayTrack { day: string; since: number; legs: TodayLeg[]; unpricedSince?: number | null; inProfit?: boolean }

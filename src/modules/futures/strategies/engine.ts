@@ -1,5 +1,4 @@
 import { futuresValidation, validationHold, validationLabel } from "../../../services/validationGate.js";
-import { TODAY_NOTE } from "../../../services/todayGate.js";
 import { FuturesSignal } from "../types/futures.types.js";
 import { permissionFor, type RadarConfig } from "../configurations/radar.config.js";
 import type { BacktestEvidence, ClassificationStatus, Direction, FuturesPrediction, OpportunityStatus, Profitability, Readiness, ReadinessItem, ReasonCode, ReferenceLevels, RiskCheck, RiskLevel, StrategyResult } from "../types/radar.types.js";
@@ -338,11 +337,10 @@ export function evaluateFutures(f: Features, cfg: RadarConfig, ctx: EngineContex
           if (todayGate) {
             // Owner decision, reconfirmed 2026-12-15 after seeing the test (intraday lost ~Rs 650 a trade under this rule on
             // 9,026 past trades): past results (paused styles, permissions, evidence) don't hold a setup; today's does.
-            // Every such READY carries TODAY_NOTE (based on today only).
             todayResult = todayGate(c.strategy.id, c.side);
             research = !todayResult.ok && inFocus(c, backtest);
             status = todayResult.ok ? "READY" : "WATCH";
-            why(todayResult.ok ? "TODAY_IN_PROFIT" : "TODAY_NOT_IN_PROFIT", todayResult.ok ? `Today: ${todayResult.detail}. ${TODAY_NOTE}` : `Today: ${todayResult.detail}`);
+            why(todayResult.ok ? "TODAY_IN_PROFIT" : "TODAY_NOT_IN_PROFIT", `Today: ${todayResult.detail}`);
           }
           else if (!paused && notPermitted(c)) { status = "WATCH"; research = inFocus(c, backtest); why("STRATEGY_NOT_PERMITTED", `${c.strategy.id} ${c.side} (${f.profile.toLowerCase()}) is not enabled for recommendations - research / investigation only`); }
           else if (paused) { status = "WATCH"; research = true; why("PROFILE_PAUSED", `${f.profile.toLowerCase()} suggestions are paused - this style lost money in past testing; paper tracked only`); }

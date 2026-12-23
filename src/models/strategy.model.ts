@@ -277,8 +277,6 @@ export interface ScoredOpportunityDto {
   quality?: { strike: number | null; risk: number | null; historical: number | null };
   /** Held at WATCH because of signal conflicts, an unconfirmed direction change, or an event in progress. */
   heldBack?: string[];
-  /** VALIDATION_GATE=TODAY: what today's READY rests on. */
-  todayNote?: string | null;
   /** OPTIONS_PLAYBOOK=ON: this setup fits a trade type's tested rule (strategyPlaybook.ts). */
   bestFit?: import("../services/strategyPlaybook.js").BestFitDto | null;
   /** The expiry this structure uses - chosen among the nearest and next expiries (§37). */

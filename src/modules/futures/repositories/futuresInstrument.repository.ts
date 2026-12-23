@@ -77,5 +77,5 @@ export function findHighImpactEvents(from: Date, to: Date) {
 
 /** The user's stated trading capital (for Futures position sizing). */
 export function findUserCapital(userId: string) {
-  return prisma.user.findUnique({ where: { id: userId }, select: { accountCapital: true } });
+  return prisma.user.findUnique({ where: { id: userId }, select: { accountCapital: true, maxRiskPerTradePercent: true } });
 }

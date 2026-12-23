@@ -67,7 +67,7 @@ import { scoreOpportunity } from "./scoring.service.js";
 import { applyScoreMode, scoreStatus, statusCutoffs } from "./optionsScoreMode.js";
 import { candidateBreaches, stressFromScenarios, viewPositionFromTrade } from "./portfolioView.js";
 import { optionsValidation, validationGateMode, validationHold, validationLabel } from "./validationGate.js";
-import { TODAY_NOTE, TODAY_QUOTE_MAX_AGE_MS, optionTodayKey, optionTodayLegs, todayCheck } from "./todayGate.js";
+import { TODAY_QUOTE_MAX_AGE_MS, optionTodayKey, optionTodayLegs, todayCheck } from "./todayGate.js";
 import { getCurrentTick, isTickStale } from "./market.service.js";
 import { OPEN_STATUSES } from "../repositories/trackedTrade.repository.js";
 import { predict } from "./predictionEngine.service.js";
@@ -1165,14 +1165,12 @@ export async function findOpportunity(
       if (validationHeld) heldBack.push(validationHeld);
       // VALIDATION_GATE=TODAY: once every live check passes the setup is followed on paper, and is READY only while
       // it is in profit after charges today.
-      let todayNote: string | null = null;
       if (validationGateMode() === "TODAY" && status === "READY" && heldBack.length === 0) {
         const today = todayCheck(optionTodayKey(underlyingSymbol, strategy), optionTodayLegs(legs), (key) => {
           const tick = getCurrentTick(key);
           return tick && !isTickStale(tick, TODAY_QUOTE_MAX_AGE_MS) ? tick : null;
         }, now.getTime());
-        if (today.ok) todayNote = `Today: ${today.detail}. ${TODAY_NOTE}.`;
-        else heldBack.push(`TODAY_NOT_IN_PROFIT: ${today.detail}`);
+        if (!today.ok) heldBack.push(`TODAY_NOT_IN_PROFIT: ${today.detail}`);
       }
       if (status === "READY" && heldBack.length) status = "WATCH";
 
@@ -1220,7 +1218,7 @@ export async function findOpportunity(
       opportunities.push({
         strategy,
         legs,
-        reason: `${todayNote ? `${todayNote} ` : ""}${explainStrategy(strategy, underlyingSymbol, regime, payoff, prediction, marketState)}`,
+        reason: explainStrategy(strategy, underlyingSymbol, regime, payoff, prediction, marketState),
         payoff,
         eventRisk: picked.eventRisk,
         status,
@@ -1247,7 +1245,6 @@ export async function findOpportunity(
         expectedEdge,
         validUntil,
         ...scored,
-        ...(todayNote ? { todayNote } : {}),
         ...(playbook.length ? { bestFit: bestFitFor(playbook, strategy, String(picked.expiry).slice(0, 10)) } : {}),
         ...(validationLabel(validation) ? { validation: validationLabel(validation)! } : {}),
       });

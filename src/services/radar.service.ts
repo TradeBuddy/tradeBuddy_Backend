@@ -31,8 +31,7 @@ import * as trackedTradeRepository from "../repositories/trackedTrade.repository
 import { STRATEGY_CATALOG, STRATEGY_LABELS, strategyBias } from "./strategyCatalog.js";
 import { assignClusters, selectBestAdvice } from "./advice.service.js";
 import { applyBestFit } from "./strategyPlaybook.js";
-import { optionTodayKey, resetToday, TODAY_NOTE } from "./todayGate.js";
-import { validationGateMode } from "./validationGate.js";
+import { optionTodayKey, resetToday } from "./todayGate.js";
 import { decayThreshold, edgeGateBlocks, isResearchOnlyStrategy } from "./signalQuality.js";
 import { getProvenStrategies, horizonForTraderType, scopeOf, type ProvenStrategies } from "./strategyEvidence.service.js";
 import { evaluateSafeMode, getSafeModePolicy } from "./safeMode.service.js";
@@ -933,7 +932,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
               newState: status,
               confidenceScore: opp.score,
               scoreShift: scoreDelta,
-              message: `${symbol} ${STRATEGY_LABELS[opp.strategy]} changed state from ${baseline.status} to ${status} (Score: ${opp.score}). ${status === "READY" ? `Review the entry trigger and risk limits before entering.${validationGateMode() === "TODAY" ? ` ${TODAY_NOTE}.` : ""}` : "Review this setup before entering; for an existing position, check its locked-trade exit plan."}`,
+              message: `${symbol} ${STRATEGY_LABELS[opp.strategy]} changed state from ${baseline.status} to ${status} (Score: ${opp.score}). ${status === "READY" ? `Review the entry trigger and risk limits before entering.` : "Review this setup before entering; for an existing position, check its locked-trade exit plan."}`,
               timestamp,
             });
           } else if (Math.abs(scoreDelta) >= 12 && now - baseline.lastScoreAlertAt >= SCORE_ALERT_MIN_INTERVAL_MS) {
@@ -989,8 +988,6 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
           netGreeks: opp.netGreeks ?? opp.payoff.netGreeks ?? null,
           probabilityOfProfit: opp.probabilityOfProfit ?? opp.payoff.probabilityOfProfit ?? null,
           reason: opp.reason,
-          // A READY held by the hysteresis band has no fresh note from this scan - the warning is still shown.
-          ...(status === "READY" && validationGateMode() === "TODAY" ? { todayNote: opp.todayNote ?? `${TODAY_NOTE}.` } : {}),
           ...(opp.bestFit ? { bestFit: opp.bestFit } : {}),
           riskWarning: opp.payoff.riskWarning,
           riskCheck: opp.riskCheck,

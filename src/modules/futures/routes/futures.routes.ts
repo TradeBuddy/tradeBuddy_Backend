@@ -170,7 +170,7 @@ const signalFilterSchema = z.object({
   direction: z.enum(["BUY", "SELL"]).optional(), regime: z.string().max(40).optional(), entryStatus: z.enum(["PENDING", "TRIGGERED", "NOT_TRIGGERED", "INVALID"]).optional(),
   outcome: z.string().max(40).optional(), lifecycle: z.string().max(40).optional(), highestTarget: z.coerce.number().int().min(0).max(3).optional(),
   minConfidence: z.coerce.number().optional(), maxConfidence: z.coerce.number().optional(), minNetR: z.coerce.number().optional(), maxNetR: z.coerce.number().optional(),
-  dataQuality: z.enum(["OK", "ISSUE"]).optional(), contractMonth: z.enum(["CURRENT", "NEXT", "FAR"]).optional(),
+  dataQuality: z.enum(["OK", "ISSUE"]).optional(), contractMonth: z.enum(["CURRENT", "NEXT", "FAR"]).optional(), ended: z.literal("true").optional(),
 });
 const signalListSchema = signalFilterSchema.extend({ page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(200).default(25), sort: z.string().max(20).default("issuedAt") });
 const signalGate = featureGate("FUTURES_PREDICTION_ENABLED");

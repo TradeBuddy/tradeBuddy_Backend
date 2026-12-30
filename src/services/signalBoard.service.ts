@@ -7,6 +7,7 @@ import { getCurrentTick } from "./market.service.js";
 import { keyForUnderlyingSymbol } from "./instrumentRegistry.js";
 import { strategyBias } from "./strategyCatalog.js";
 import type { IndicatorReadDto } from "./indicatorRead.js";
+import { entryShortDelta } from "./lockedTradeRules.js";
 import { indicatorGateOn, indicatorReadFor, isBuyableState, liveTrend, signalChecks, type SignalCheck, type Trend } from "./autoPilot.service.js";
 
 /**
@@ -90,7 +91,7 @@ export async function getSignalBoard(symbols: string[] = DEFAULT_BOARD_SYMBOLS, 
       indicatorScores: indicatorGateOn() ? new Map([[symbol, indicators?.score ?? null]]) : undefined,
     };
     const setups = opps.map((opp): SignalBoardSetup => {
-      const checks = signalChecks({ symbol, strategy: opp.strategy, maxLoss: opp.maxLoss, maxProfit: opp.maxProfit, prediction: opp.prediction ?? null }, ctx);
+      const checks = signalChecks({ symbol, strategy: opp.strategy, maxLoss: opp.maxLoss, maxProfit: opp.maxProfit, prediction: opp.prediction ?? null, shortDelta: entryShortDelta(opp) }, ctx);
       const radarReady = isBuyableState(opp.recommendationState, opp.status);
       return {
         strategy: opp.strategy,

@@ -59,6 +59,9 @@ import {
   toDisplayStatus,
   earliestExpiry,
   entryPrices,
+  entryShortDelta,
+  SHORT_DELTA_CLEAR,
+  SHORT_DELTA_EXIT,
   ideaMarkPnl,
   evaluateLockedTrade,
   IDEA_HEADLINE,
@@ -977,7 +980,7 @@ export interface LockExperiment {
   reason: string;
 }
 
-export async function lockOpportunity(userId: string, input: LockTradeInput, links: { rolledFromId?: string; experiment?: LockExperiment; autoPilot?: boolean } = {}): Promise<TrackedTrade> {
+export async function lockOpportunity(userId: string, input: LockTradeInput, links: { rolledFromId?: string; experiment?: LockExperiment; autoPilot?: boolean; requireReady?: boolean } = {}): Promise<TrackedTrade> {
   requireSchema();
   const user = await userRepository.findById(userId);
   if (!user) throw new NotFoundError("User not found");
@@ -1134,6 +1137,15 @@ export async function lockOpportunity(userId: string, input: LockTradeInput, lin
         throw new ConflictError(`This setup is no longer valid (${rejection?.code ?? "OPPORTUNITY_EXPIRED"}): ${rejection?.reason ?? response.noOpportunityReason ?? "not offered on the latest evaluation"}`);
       }
     } else {
+    // Auto-pilot's radar buys (no person reviewing them): the fresh evaluation itself must be READY. The radar keeps showing
+    // READY while the score dips just under the cut-off (displayedState) - 29 Dec bought a NIFTY put butterfly at 79.79
+    // whose own entry trigger said WAIT. And never a credit position already at the plan's delta exit - 28-29 Dec
+    // SHRIRAMFIN (0.44) and RELIANCE (0.42) were closed by it 3 minutes after they were bought.
+    if (links.requireReady) {
+      if (found.status !== "READY") throw new ConflictError(`${symbol} ${found.strategy} is ${found.status} on the fresh check, not READY (NOT_READY) - nothing was bought${found.entryTrigger ? `: ${found.entryTrigger}` : ""}`);
+      const shortDelta = entryShortDelta(found);
+      if (shortDelta !== null && shortDelta > SHORT_DELTA_CLEAR) throw new ConflictError(`${symbol} ${found.strategy}: the sold option's delta is already ${shortDelta} (max ${SHORT_DELTA_CLEAR} to enter, the plan exits past ${SHORT_DELTA_EXIT}) (SHORT_DELTA_AT_ENTRY) - nothing was bought`);
+    }
     if (input.expectedLegs && (input.expectedLegs.length !== found.legs.length || input.expectedLegs.some((leg, index) => {
       const current = found.legs[index];
       return leg.action !== current.action || leg.optionType !== current.optionType || leg.strike !== current.strike || leg.expiry.slice(0, 10) !== current.expiry.slice(0, 10);

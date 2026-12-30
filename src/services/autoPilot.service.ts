@@ -30,6 +30,7 @@ import { getFeatureWeight } from "./featureWeights.service.js";
 import { indicatorRead, type IndicatorReadDto } from "./indicatorRead.js";
 import { hasAutoPilotTierException } from "./traderProfile.js";
 import { getLatestPrediction } from "./predictionCache.js";
+import { entryShortDelta, SHORT_DELTA_CLEAR, SHORT_DELTA_EXIT } from "./lockedTradeRules.js";
 import { accountTrips, decideEntry, loadPassBreakers, strategyKeyOf, type PassBreakers } from "./strategySuspension.service.js";
 import { SHADOW_STATES, type BreakerTrip } from "./circuitBreaker.js";
 import { experimentValidation, optionsValidation, usageAllowed, validationGateMode, validationHold } from "./validationGate.js";
@@ -300,6 +301,8 @@ export interface AutoCandidate {
   roundTripCost?: number | null;
   /** The thinnest option leg: widest bid/ask spread (% of mid) and smallest open interest; undefined = not known. */
   liquidity?: LegLiquidity | null;
+  /** Largest sold-option delta a credit setup would start with (entryShortDelta); null / undefined = not credit, or not known. */
+  shortDelta?: number | null;
 }
 
 export interface LegLiquidity {
@@ -396,7 +399,7 @@ export interface SignalContext {
 }
 
 export interface SignalCheck {
-  check: "PROVEN_EDGE" | "RISK_REWARD" | "COVERS_COSTS" | "LIQUIDITY" | "CONCENTRATION" | "TREND" | "RADAR_AND_INDICATORS";
+  check: "PROVEN_EDGE" | "RISK_REWARD" | "COVERS_COSTS" | "LIQUIDITY" | "SHORT_DELTA" | "CONCENTRATION" | "TREND" | "RADAR_AND_INDICATORS";
   pass: boolean;
   detail: string;
 }
@@ -430,6 +433,13 @@ export function signalChecks(opp: AutoCandidate, ctx: SignalContext): SignalChec
       check: "LIQUIDITY",
       pass: liquidEnough(liq),
       detail: liq ? `Thinnest leg: spread ${liq.maxSpreadPercent ?? "?"}% (max ${MAX_LEG_SPREAD_PERCENT}%), open interest ${liq.minOpenInterest ?? "?"} (min ${MIN_LEG_OPEN_INTEREST})` : "No option legs",
+    });
+  }
+  if (opp.shortDelta !== undefined && opp.shortDelta !== null) {
+    checks.push({
+      check: "SHORT_DELTA",
+      pass: opp.shortDelta <= SHORT_DELTA_CLEAR,
+      detail: `Sold option's delta ${opp.shortDelta} (max ${SHORT_DELTA_CLEAR} to enter; the plan exits past ${SHORT_DELTA_EXIT})`,
     });
   }
   if (ctx.concentration) {
@@ -1330,7 +1340,7 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
       readyQuotesCheck(opp.legs, now, { maxAgeMs: QUOTE_FRESHNESS_MS.autoExecution, syncMs: QUOTE_FRESHNESS_MS.multiLegSync }).ok;
     const buyable = todayMode ? opp.recommendationState === "QUALIFIED" && opp.status === "READY" : isBuyableState(opp.recommendationState, opp.status);
     if (buyable && hasHoldEdge(opp.holdingOutlook) && quotesFreshForExec) {
-      seen.set(`${opp.underlyingSymbol.toUpperCase()}|${opp.strategy}`, { symbol: opp.underlyingSymbol, strategy: opp.strategy, maxLoss: opp.maxLoss, maxProfit: opp.maxProfit, prediction: opp.prediction ? { direction: opp.prediction.direction, probabilityUp: opp.prediction.probabilityUp } : null, targetPnl: opp.exitPlan?.targetPnl ?? null, roundTripCost: opp.legs?.length ? roundTripCost(opp.legs, estimateTransactionCost(opp.legs, opp.legs[0]?.lotSize ?? 1)) : null, liquidity: legLiquidity(opp.legs), at: now });
+      seen.set(`${opp.underlyingSymbol.toUpperCase()}|${opp.strategy}`, { symbol: opp.underlyingSymbol, strategy: opp.strategy, maxLoss: opp.maxLoss, maxProfit: opp.maxProfit, prediction: opp.prediction ? { direction: opp.prediction.direction, probabilityUp: opp.prediction.probabilityUp } : null, targetPnl: opp.exitPlan?.targetPnl ?? null, roundTripCost: opp.legs?.length ? roundTripCost(opp.legs, estimateTransactionCost(opp.legs, opp.legs[0]?.lotSize ?? 1)) : null, liquidity: legLiquidity(opp.legs), shortDelta: entryShortDelta(opp), at: now });
     }
   }
   // Buy anything seen QUALIFIED in the last RECENT_QUALIFIED_MS, not only what is QUALIFIED this exact pass. TODAY mode: only what is Ready now.
@@ -1420,7 +1430,7 @@ async function runForUser(user: User, canBuy: boolean, ctx: PassContext): Promis
       continue;
     }
     try {
-      const trade = await lockOpportunity(user.id, { symbol: buy.symbol, strategy: buy.strategy, kind: "STRATEGY", entered: true }, { autoPilot: ownScan });
+      const trade = await lockOpportunity(user.id, { symbol: buy.symbol, strategy: buy.strategy, kind: "STRATEGY", entered: true }, { autoPilot: ownScan, requireReady: true });
       managed.add(trade.id);
       entriesToday[buy.strategy] = (entriesToday[buy.strategy] ?? 0) + 1;
       const symbol = buy.symbol.toUpperCase();

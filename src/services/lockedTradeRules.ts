@@ -1358,6 +1358,25 @@ const BUTTERFLIES = new Set<StrategyType>(["BUTTERFLY", "PUT_BUTTERFLY", "IRON_B
 const TESTED_SIDE_STRATEGIES = new Set<StrategyType>(["IRON_CONDOR", "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_BUTTERFLY"]);
 /** Sold at the money by design: each sold leg starts near 0.50 delta, so "turned directional" is the sold pair's net delta, not each leg's own. */
 const ATM_SHORT_STRATEGIES = new Set<StrategyType>(["IRON_BUTTERFLY", "SHORT_STRADDLE"]);
+/** A credit plan exits once a sold option's delta (an at-the-money sold pair: its net delta) passes this. */
+export const SHORT_DELTA_EXIT = 0.4;
+/** The delta exit re-arms only below this - and auto-pilot opens nothing above it, or the plan would close it on the next small move. */
+export const SHORT_DELTA_CLEAR = 0.35;
+
+/** The delta(s) the plan's short-delta exit judges, from each leg's current delta. Unknown deltas are left out. Pure. */
+export function shortDeltaExposure(strategy: string, legs: ReadonlyArray<{ action: string; optionType: string }>, deltas: ReadonlyArray<number | null | undefined>): number[] {
+  const shortDeltas = legs.map((leg, i) => (leg.action === "SELL" && leg.optionType !== "EQ" ? deltas[i] : null)).filter((d): d is number => typeof d === "number");
+  // An at-the-money sold pair (call delta ~+0.5, put ~-0.5) nets to ~0; it turns directional as that net grows.
+  if (!ATM_SHORT_STRATEGIES.has(strategy as StrategyType)) return shortDeltas;
+  return shortDeltas.length >= 2 ? [round2(shortDeltas.reduce((sum, d) => sum + d, 0))] : [];
+}
+
+/** The largest short-delta exposure a new credit position would start with; null = not a credit plan, or no delta known. Pure. */
+export function entryShortDelta(opp: { strategy: string; exitPlan?: { kind?: string } | null; legs?: ReadonlyArray<{ action: string; optionType: string; delta?: number | null }> | null }): number | null {
+  if (opp.exitPlan?.kind !== "CREDIT" || !opp.legs?.length) return null;
+  const exposure = shortDeltaExposure(opp.strategy, opp.legs, opp.legs.map((leg) => leg.delta));
+  return exposure.length ? round2(Math.max(...exposure.map(Math.abs))) : null;
+}
 const istDay = (ms: number) => new Date(ms + 330 * MINUTE).toISOString().slice(0, 10);
 /** The plan closes expiry-day positions by 14:45 IST; the cut-off alert starts at 14:00 (1.5h before the 15:30 expiry) to leave time to act. */
 const EXPIRY_DAY_HOURS = 1.5;
@@ -2272,11 +2291,10 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
 
     // The plan's Greek exits. A sold option past 0.40 delta has turned the trade into a directional bet against you.
     const shortDeltas = trade.legs.map((leg, i) => (leg.action === "SELL" && leg.optionType !== "EQ" ? ctx.quotes[i]?.delta : null)).filter((d): d is number => typeof d === "number");
-    // An at-the-money sold pair (call delta ~+0.5, put ~-0.5) nets to ~0; it turns directional as that net grows.
     const atmShort = ATM_SHORT_STRATEGIES.has(trade.strategy);
-    const shortNetDelta = atmShort && shortDeltas.length >= 2 ? round2(shortDeltas.reduce((sum, d) => sum + d, 0)) : null;
-    const shortExposure = atmShort ? (shortNetDelta === null ? [] : [shortNetDelta]) : shortDeltas;
-    const shortBreach = credit && shortExposure.some((d) => Math.abs(d) > 0.4);
+    const shortExposure = shortDeltaExposure(trade.strategy, trade.legs, trade.legs.map((_, i) => ctx.quotes[i]?.delta));
+    const shortNetDelta = atmShort ? (shortExposure[0] ?? null) : null;
+    const shortBreach = credit && shortExposure.some((d) => Math.abs(d) > SHORT_DELTA_EXIT);
     const shortHeld = persisted(state, "SHORT_DELTA", shortBreach, ctx.now, protectConfirmMs);
     if (shortHeld) {
       reasons.push(
@@ -2286,7 +2304,7 @@ function evaluateCore(trade: LockedTradeInput, ctx: MonitorContext): Omit<Monito
       );
       conditions.add("SHORT_DELTA");
     }
-    if (stepEpisode(state, "SHORT_DELTA", { trigger: shortHeld, hold: credit && shortExposure.some((d) => Math.abs(d) > 0.35), now: ctx.now, cooldownMs })) {
+    if (stepEpisode(state, "SHORT_DELTA", { trigger: shortHeld, hold: credit && shortExposure.some((d) => Math.abs(d) > SHORT_DELTA_CLEAR), now: ctx.now, cooldownMs })) {
       pushAlert("SHORT_DELTA", severityFor(entered, "WARNING", "HIGH"), `${trade.underlyingSymbol} ${strategyLabel}: a sold option has turned against you`, `${reasons[reasons.length - 1]}. From here the position behaves like a directional bet against you, and losses grow faster as it moves.`, reasons.slice(-1), entered ? "The plan says exit." : "This idea passed its delta exit.");
     }
 

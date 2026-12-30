@@ -18,6 +18,7 @@ export const signalQualityConfig = (): SignalQualityConfig => env.signalQuality;
 
 /** Why a signal was not shown (logged with the signal - E2). */
 export type HiddenReason =
+  | "MOMENTUM_OFF" // A0
   | "GAP_FADE_PUT" // A1
   | "MOMENTUM_CALL_NOT_STRONG" // A2
   | "INDICATOR_PREDICTION_DISAGREES" // A3
@@ -52,12 +53,15 @@ export function spreadPercent(bid: number | null, ask: number | null): number | 
 }
 
 /**
- * Rules A1-A4 and B1 for one live BUY signal, in that order: the first that applies hides it. Null = may be shown.
+ * Rules A0-A4 and B1 for one live BUY signal, in that order: the first that applies hides it. Null = may be shown.
  * Unknown inputs never hide a signal on their own, except A3, whose rule is "only when the engine agrees": no fresh
  * reading = no agreement. Pure.
  */
 export function signalRuleBlock(s: RuleSignal, ctx: RuleContext, cfg: SignalQualityConfig = signalQualityConfig()): RuleBlock | null {
   const call = s.optionType === "CE";
+  if (!cfg.momentumSignals && s.experiment === "MIDDAY_MOMENTUM") {
+    return { code: "MOMENTUM_OFF", detail: "Midday momentum is switched off: its live paper trades lost money after charges" };
+  }
   if (cfg.gapFadeCallsOnly && s.experiment === "GAP_FADE" && !call) {
     return { code: "GAP_FADE_PUT", detail: "Gap-fade puts are not shown: they won 29% of the time in testing and the average trade's range includes a loss" };
   }

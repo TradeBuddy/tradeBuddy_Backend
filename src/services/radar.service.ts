@@ -221,9 +221,9 @@ export function nextLifecycleStatus(
 }
 
 /**
- * The state a setup is shown with: the radar's own confirmed lifecycle decides. A confirmed READY (with its
- * hysteresis band) shows as QUALIFIED even when this scan's engine read dipped to WATCH just under the
- * cut-off, and a status that isn't READY never shows as QUALIFIED - so the label always matches
+ * The state a setup is shown with: the radar's own confirmed lifecycle decides. A confirmed READY shows as QUALIFIED
+ * (the caller passes WATCH while the score is under the cut-off, even though the hysteresis band keeps the tracked
+ * status READY), and a status that isn't READY never shows as QUALIFIED - so the label always matches
  * "Ready for N min" and the "Ready only" filter. The engine's finer reads (e.g. WAIT_CONFIRMATION) are kept
  * where they don't contradict.
  */
@@ -878,10 +878,14 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
         const readiness = confirmRadarReady(status === "READY", now, signalBase?.readyWindow, { reset: status !== "READY" && !scoreOnly && !dataOnly, dataGlitch: dataOnly });
         const confirmingReady = status === "READY" && !readiness.confirmed;
         if (confirmingReady) status = "WATCH";
+        // The band keeps the tracked lifecycle (and its alerts) steady, but a person buys from the label: under the
+        // cut-off the row shows WATCH until the score is back (29 Dec: a NIFTY put butterfly read READY at 79.79).
+        const belowBar = status === "READY" && opp.score < readyCutoff;
+        const shownStatus: OpportunityLifecycleStatus = belowBar ? "WATCH" : status;
 
         const nextState: PreviousOppState = {
           readyWindow: readiness.window,
-          shownState: displayedState(status, opp.recommendationState, confirmingReady),
+          shownState: displayedState(shownStatus, opp.recommendationState, confirmingReady),
           shownGrade: opp.grade ?? null,
           challenger: opp.pendingChallenger ? (prevState?.challenger?.structureKey === opp.pendingChallenger ? prevState.challenger : { structureKey: opp.pendingChallenger, since: now }) : null,
           symbol,
@@ -962,7 +966,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
         }
 
         // "Already bought today's signal?" lists what was Ready today. Setups built on a user's own shares stay private.
-        if (status === "READY" && !isResearchOnlyStrategy(opp.legs) && !opp.legs.some((leg) => leg.existingPosition)) {
+        if (shownStatus === "READY" && !isResearchOnlyStrategy(opp.legs) && !opp.legs.some((leg) => leg.existingPosition)) {
           recordReady({
             symbol, label: STRATEGY_LABELS[opp.strategy] ?? opp.strategy, legs: optionTodayLegs(opp.legs), link: `/opportunity/${encodeURIComponent(symbol)}/${opp.strategy}`,
             contract: `${opp.legs.map((leg) => (leg.optionType === "EQ" ? `${leg.action} shares` : `${leg.action} ${leg.strike} ${leg.optionType}`)).join(" + ")} · ${String(opp.legs[0]?.expiry ?? "").slice(0, 10)}`,
@@ -978,7 +982,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
           underlyingSymbol: symbol,
           strategy: opp.strategy,
           strategyLabel: STRATEGY_LABELS[opp.strategy] ?? opp.strategy,
-          status,
+          status: shownStatus,
           predictionVersion: nextState.version,
           signalSince: new Date(nextState.versionSince).toISOString(),
           statusSince: new Date(nextState.statusSince).toISOString(),
@@ -1014,10 +1018,11 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
           lastRecalculated: timestamp,
           dataTimestamp: regime.dataQuality?.dataTimestamp ?? null,
           decay: decay === null ? null : { travelledFraction: decay, spotAtVersion, expectedMoveAtVersion },
-          heldBack: confirmingReady ? [...(opp.heldBack ?? []), "Confirming entry conditions across scans for at least 15 seconds"] : opp.heldBack,
+          heldBack: confirmingReady ? [...(opp.heldBack ?? []), "Confirming entry conditions across scans for at least 15 seconds"]
+            : belowBar ? [...(opp.heldBack ?? []), `Score ${opp.score} is just under the Ready bar (${readyCutoff}) - wait until it is back`] : opp.heldBack,
           ...(opp.aiReview ? { aiReview: opp.aiReview } : {}),
           decision: result.decision?.decision,
-          recommendationState: displayedState(status, opp.recommendationState, confirmingReady),
+          recommendationState: displayedState(shownStatus, opp.recommendationState, confirmingReady),
           confidenceLevels: opp.confidenceLevels,
           grade: opp.grade,
           expiry: opp.expiry,

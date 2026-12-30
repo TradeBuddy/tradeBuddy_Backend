@@ -246,6 +246,9 @@ export const env = {
    * is the forward check, and the thresholds are to be re-tuned on it only with a holdout period kept back.
    */
   signalQuality: {
+    // A0 - Midday momentum BUYs shown to users. Off since 30 Dec 2026 (owner), with the auto-pilot switch above; hidden
+    // signals are still logged and followed for comparison.
+    momentumSignals: optionalEnv("SQ_MOMENTUM_SIGNALS_ENABLED", "false") === "true",
     // A1 - Gap fade: calls only (puts: 29% win, PF 1.42, range of the average trade includes 0).
     gapFadeCallsOnly: optionalEnv("SQ_GAP_FADE_CALLS_ONLY_ENABLED", "true") === "true",
     // A2 - Midday momentum: puts always; calls only when today's verdict is STRONG (reward : risk >= this).
@@ -377,8 +380,11 @@ export const env = {
      * MIDDAY_MOMENTUM paper experiment (autoPilot.middayMomentumSignal): trader types it runs for (empty = off) and the
      * indices it trades. 517 sessions of 5-minute data (Oct 2024 - Oct 2026): NIFTY t 1.87, SENSEX t 1.90, positive
      * in both halves; BANKNIFTY lost (monthly-only expiry) and is not in the default.
+     * Off by default since 30 Dec 2026 (owner): those numbers are on model premiums. Live paper trades 21-28 Dec made
+     * -10,203 over 26 trades (average win 583, average loss 1,722, 58% won). Positions already open still exit by the
+     * rule. Turn on with AUTO_PILOT_MOMENTUM_TRADER_TYPES=INTRADAY_TRADER,OPTIONS_TRADER.
      */
-    momentumTraderTypes: optionalEnv("AUTO_PILOT_MOMENTUM_TRADER_TYPES", "INTRADAY_TRADER,OPTIONS_TRADER").split(",").map((s) => s.trim()).filter(Boolean),
+    momentumTraderTypes: optionalEnv("AUTO_PILOT_MOMENTUM_TRADER_TYPES", "").split(",").map((s) => s.trim()).filter(Boolean),
     momentumSymbols: optionalEnv("AUTO_PILOT_MOMENTUM_SYMBOLS", "NIFTY,SENSEX").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
     /** Indices INDICATOR-mode accounts trade (autoPilot.indicatorEntrySignal); BANKNIFTY lost in the test and is not in the default. */
     indicatorSymbols: optionalEnv("AUTO_PILOT_INDICATOR_SYMBOLS", "NIFTY,SENSEX").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),

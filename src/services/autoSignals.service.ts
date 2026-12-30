@@ -394,7 +394,7 @@ export function decorateBuy(s: AutoSignal, now: number): AutoSignal {
 }
 
 /**
- * The signal-quality rules over today's signals (signalQuality.ts): A1-A4 and B1 per signal, then A5 (only the best
+ * The signal-quality rules over today's signals (signalQuality.ts): A0-A4 and B1 per signal, then A5 (only the best
  * BUY). Every BUY a rule removes comes back in `hidden` with its contract, for the log (E2); the user sees a WAIT row
  * saying why. Pure given the inputs.
  */

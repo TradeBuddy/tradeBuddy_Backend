@@ -51,6 +51,7 @@ import {
   type RegimeState,
   type TrendComponents,
 } from "./marketState.service.js";
+import { entryShortDelta, SHORT_DELTA_CLEAR, SHORT_DELTA_EXIT } from "./lockedTradeRules.js";
 import { buildExitPlan, confidenceLevels, evaluateStrategyGates, parityCheck, perTradeLossLimit, type EventMoveDto } from "./strategyGates.js";
 import { categoryForCode, otherRejectionsNote, type ReasonCode, type RecommendationState } from "./reasonCodes.js";
 import { getEventMove } from "./eventMove.service.js";
@@ -1164,6 +1165,9 @@ export async function findOpportunity(
       });
       const validationHeld = validationHold(validation);
       if (validationHeld) heldBack.push(validationHeld);
+      // Never READY at the plan's own exit: a sold option already near its 0.40-delta exit would say "exit" right after the buy.
+      const shortDelta = entryShortDelta({ strategy, exitPlan: { kind: payoff.netPremium > 0 ? "CREDIT" : "DEBIT" }, legs });
+      if (shortDelta !== null && shortDelta > SHORT_DELTA_CLEAR) heldBack.push(`Sold option's delta is already ${shortDelta} (max ${SHORT_DELTA_CLEAR} to enter) - the plan exits past ${SHORT_DELTA_EXIT}, so it could tell you to exit right after buying`);
       // VALIDATION_GATE=TODAY: once every live check passes the setup is followed on paper, and is READY only while
       // it is in profit after charges today.
       const passedRules = status === "READY" && heldBack.length === 0;

@@ -15,6 +15,7 @@ import {
   MOMENTUM_ENTRY_DELAY, MOMENTUM_ENTRY_WINDOW, MOMENTUM_MIN_MOVE, MOMENTUM_PREDICTION_MAX_AGE_MS, gapFadeSignal, indicatorGuardBlock, indicatorSuggestion, intradayIndicatorRead, istMinutes,
   middayMomentumSignal, momentumCheckpoint, momentumGuardBlock, todaysFiveMinuteCloses,
 } from "./autoPilot.service.js";
+import { activeWorldShock, shockText } from "./worldNews.service.js";
 import { actionLabel, bestNowOnly, entryState, noDuplicateIndexBet, signalQualityConfig, signalRuleBlock, signalTicket, spreadPercent, type EntryState, type HiddenReason, type SignalTicket } from "./signalQuality.js";
 
 /**
@@ -369,7 +370,8 @@ export async function autoSignalsNow(now = Date.now(), losses: (experiment: Expe
   const openSignals = signalQualityConfig().noDuplicateIndexBet
     ? await prisma.optionsRadarSignal.findMany({ where: { tradeDate: istDateKey(new Date(now)), status: "OPEN", hidden: false }, select: { symbol: true, optionType: true } })
     : [];
-  const { shown, hidden } = applySignalQuality(withToday, { eventToday, openSignals, prediction: (symbol) => getLatestPrediction(symbol, signalQualityConfig().indicatorPredictionMaxAgeSec * 1000, now) }, now);
+  const shock = activeWorldShock(now);
+  const { shown, hidden } = applySignalQuality(withToday, { eventToday, worldNews: shock ? shockText(shock) : null, openSignals, prediction: (symbol) => getLatestPrediction(symbol, signalQualityConfig().indicatorPredictionMaxAgeSec * 1000, now) }, now);
   const dataStatus: DataStatus = staleSymbols.length
     ? { ok: false, staleSymbols, message: `Prices for ${staleSymbols.join(" and ")} are not updating. Don't buy now. If you hold a signal, keep your stop-loss order at your broker.` }
     : { ok: true, staleSymbols: [], message: null };
@@ -398,13 +400,13 @@ export function decorateBuy(s: AutoSignal, now: number): AutoSignal {
  * BUY). Every BUY a rule removes comes back in `hidden` with its contract, for the log (E2); the user sees a WAIT row
  * saying why. Pure given the inputs.
  */
-export function applySignalQuality(signals: AutoSignal[], ctx: { eventToday: EventToday | null; prediction: (symbol: string) => { direction: string } | null; openSignals?: Array<{ symbol: string; optionType: string }> }, now: number): { shown: AutoSignal[]; hidden: HiddenSignal[] } {
+export function applySignalQuality(signals: AutoSignal[], ctx: { eventToday: EventToday | null; worldNews?: string | null; prediction: (symbol: string) => { direction: string } | null; openSignals?: Array<{ symbol: string; optionType: string }> }, now: number): { shown: AutoSignal[]; hidden: HiddenSignal[] } {
   const hidden: HiddenSignal[] = [];
   const ruled = signals.map((s) => {
     if (!isBuy(s)) return s;
     const optionType = s.action === "BUY_CALL" ? "CE" : "PE";
     const block = signalRuleBlock({ symbol: s.symbol, experiment: s.experiment, optionType, verdict: s.today?.verdict ?? null, rewardRisk: s.today?.rewardRisk ?? null, bid: s.contract?.bid ?? null, ask: s.contract?.ask ?? null },
-      { eventToday: ctx.eventToday, prediction: s.experiment === "INDICATOR" ? ctx.prediction(s.symbol) : null });
+      { eventToday: ctx.eventToday, worldNews: ctx.worldNews, prediction: s.experiment === "INDICATOR" ? ctx.prediction(s.symbol) : null });
     if (!block) return s;
     hidden.push({ ...s, hiddenReason: block.code, hiddenDetail: block.detail });
     return asHiddenWait(s, block.code, block.detail);

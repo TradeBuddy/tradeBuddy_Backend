@@ -7,6 +7,7 @@ import * as upstoxFeed from "../integrations/upstox/upstox.websocket.js";
 import { getSafeModePolicy } from "./safeMode.service.js";
 import { getFeatureStatuses } from "./featureWeights.service.js";
 import { getNewsHealth } from "./news.service.js";
+import { getWorldNewsHealth } from "./worldNews.service.js";
 
 /**
  * One place to see whether the system's assumptions hold in production:
@@ -118,6 +119,7 @@ export async function getSystemHealth() {
     eventLoopDelay: readLoopDelay(),
     feedFields: getFeedFieldReport(),
     news: getNewsHealth(),
+    worldNews: getWorldNewsHealth(),
     safeMode: getSafeModePolicy(),
     gatedFeatures: getFeatureStatuses(),
   };

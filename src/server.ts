@@ -48,6 +48,7 @@ import * as optionChainService from "./services/optionChain.service.js";
 import { allUnderlyingSymbols, getKnownLevels, registerUnderlying, symbolForUnderlyingKey, underlyingForOption } from "./services/instrumentRegistry.js";
 import * as instrumentRepository from "./repositories/instrument.repository.js";
 import { isIndianMarketOpen } from "./utils/marketHours.js";
+import { onWorldShock, startWorldNewsPolling, stopWorldNewsPolling } from "./services/worldNews.service.js";
 import { onNews, setMatchers as setNewsMatchers, startNewsPolling, stopNewsPolling } from "./services/news.service.js";
 import { startSchemaWatch, stopSchemaWatch, warnIfSchemaOutdated } from "./services/systemHealth.service.js";
 import { startTradeMonitor, stopTradeMonitor } from "./services/trackedTrade.service.js";
@@ -196,6 +197,12 @@ async function main(): Promise<void> {
     for (const symbol of item.symbols) triggerDispatcher.fire(symbol, ["NEWS"]);
   });
   startNewsPolling();
+  // World news: a new market-wide shock alerts everyone; the indices are re-read at once, stocks on the next scan.
+  onWorldShock((shock) => {
+    radarService.announceWorldShock(shock);
+    for (const symbol of ["NIFTY", "BANKNIFTY", "SENSEX"]) triggerDispatcher.fire(symbol, ["NEWS"]);
+  });
+  startWorldNewsPolling();
   // Trades users actually took: target / stop / time stop / regime change, every 15s.
   startTradeMonitor();
   // Raw ticks to disk - the history a tick-level scalper rule is validated on before it's built (TICK_RECORDING).
@@ -453,6 +460,7 @@ async function main(): Promise<void> {
     clearInterval(outcomeInterval);
     triggerDispatcher.stop();
     stopNewsPolling();
+    stopWorldNewsPolling();
     stopTradeMonitor();
     await stopTickRecorder();
     stopSchemaWatch();

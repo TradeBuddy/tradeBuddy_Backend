@@ -546,6 +546,17 @@ export const env = {
     pauseMinutes: Number(optionalEnv("NEWS_PAUSE_MINUTES", "10")),
   },
 
+  // World news (worldNews.service.ts): public headline feeds. A new, confirmed market-wide shock holds every new entry
+  // for holdMinutes of market time. officialSources: one headline from them is enough.
+  worldNews: {
+    enabled: optionalEnv("WORLD_NEWS_ENABLED", "true") === "true",
+    feedUrls: optionalEnv("WORLD_NEWS_FEED_URLS", "https://www.aljazeera.com/xml/rss/all.xml,https://www.cnbc.com/id/100727362/device/rss/rss.html,https://www.federalreserve.gov/feeds/press_all.xml")
+      .split(",").map((url) => url.trim()).filter(Boolean),
+    pollMs: Number(optionalEnv("WORLD_NEWS_POLL_MS", "120000")),
+    holdMinutes: Number(optionalEnv("WORLD_NEWS_HOLD_MINUTES", "30")),
+    officialSources: ["federalreserve.gov"],
+  },
+
   // Peer groups: optional JSON {"SECTOR": ["SYM", ...]} overriding the
   // built-in sector map; correlation-derived peers are used when available.
   sectorMapJson: optionalEnv("SECTOR_MAP_JSON", ""),

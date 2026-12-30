@@ -18,6 +18,7 @@ export const signalQualityConfig = (): SignalQualityConfig => env.signalQuality;
 
 /** Why a signal was not shown (logged with the signal - E2). */
 export type HiddenReason =
+  | "WORLD_NEWS" // new market-wide shock (worldNews.service)
   | "MOMENTUM_OFF" // A0
   | "GAP_FADE_PUT" // A1
   | "MOMENTUM_CALL_NOT_STRONG" // A2
@@ -45,6 +46,8 @@ export interface RuleContext {
   prediction: { direction: string } | null;
   /** An India HIGH-impact event in today's session. */
   eventToday: { name: string; at: string } | null;
+  /** Set while a world-news shock holds new entries: the text to show. */
+  worldNews?: string | null;
 }
 
 /** (ask - bid) / ask in %, or null without a two-sided quote. Pure. */
@@ -59,6 +62,7 @@ export function spreadPercent(bid: number | null, ask: number | null): number | 
  */
 export function signalRuleBlock(s: RuleSignal, ctx: RuleContext, cfg: SignalQualityConfig = signalQualityConfig()): RuleBlock | null {
   const call = s.optionType === "CE";
+  if (ctx.worldNews) return { code: "WORLD_NEWS", detail: ctx.worldNews };
   if (!cfg.momentumSignals && s.experiment === "MIDDAY_MOMENTUM") {
     return { code: "MOMENTUM_OFF", detail: "Midday momentum is switched off: its live paper trades lost money after charges" };
   }

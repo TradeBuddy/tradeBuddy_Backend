@@ -1,3 +1,4 @@
+import { activeWorldShock, shockText, type WorldShock } from "./worldNews.service.js";
 import { statusCutoffs } from "./optionsScoreMode.js";
 import { trackJob } from "../utils/stallWatch.js";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
@@ -928,7 +929,9 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
               before: baseline.score,
               after: opp.score,
             });
-            if (shouldAlertStateChange(baseline.status, status, scoreDelta)) broadcastAlert({
+            // World news pauses every setup at once: announceWorldShock sent the one market alert, not one per setup.
+            const pausedByWorldNews = status === "PAUSED" && activeWorldShock(now) !== null;
+            if (!pausedByWorldNews && shouldAlertStateChange(baseline.status, status, scoreDelta)) broadcastAlert({
               id: `${oppKey}:v${nextState.version}:${baseline.status}->${status}:${now}`,
               type: "STATE_CHANGE",
               underlyingSymbol: symbol,
@@ -1214,6 +1217,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
   });
   if (!personalized) markSymbolLeads(allOpportunities, now);
 
+  const worldShock = activeWorldShock(now);
   const highSeverityEvent = upcomingEvents.find((e) => e.riskLevel === "HIGH");
 
   const fallbackSentiment = niftyRegime?.sentiment ?? "NEUTRAL";
@@ -1263,7 +1267,7 @@ async function scanRadarNowUntracked(userId?: string, options: { symbols?: strin
       description: `Market is ${fallbackCondition.replace(/_/g, " ").toLowerCase()} with ${fallbackSentiment.toLowerCase()} sentiment`,
     },
     indiaVix: vixDetails,
-    majorEventRisk: {
+    majorEventRisk: worldShock ? { active: true, name: worldShock.title, riskLevel: "HIGH", warning: shockText(worldShock) } : {
       active: !!highSeverityEvent,
       name: highSeverityEvent?.name ?? null,
       riskLevel: highSeverityEvent?.riskLevel ?? null,
@@ -1321,6 +1325,11 @@ function buildEmptySummary(): RadarSummaryDto {
  * downgraded to STALE so no client can present it as an actionable
  * READY/WATCH setup.
  */
+/** Tells every client about a world-news shock the moment it is confirmed (worldNews.service). */
+export function announceWorldShock(shock: WorldShock): void {
+  broadcastAlert({ id: `world_${shock.key}`, type: "EVENT_ALERT", underlyingSymbol: "MARKET", message: `${shockText(shock)}. If you hold a trade, check its stop-loss.`, timestamp: new Date().toISOString() });
+}
+
 /**
  * The last shared scan as-is, without ever starting one - for background
  * readers (locked-trade monitor) that must not trigger a full radar scan.

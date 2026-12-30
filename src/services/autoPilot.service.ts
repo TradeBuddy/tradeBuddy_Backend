@@ -30,6 +30,7 @@ import { getFeatureWeight } from "./featureWeights.service.js";
 import { indicatorRead, type IndicatorReadDto } from "./indicatorRead.js";
 import { hasAutoPilotTierException } from "./traderProfile.js";
 import { getLatestPrediction } from "./predictionCache.js";
+import { activeWorldShock } from "./worldNews.service.js";
 import { entryShortDelta, SHORT_DELTA_CLEAR, SHORT_DELTA_EXIT } from "./lockedTradeRules.js";
 import { accountTrips, decideEntry, loadPassBreakers, strategyKeyOf, type PassBreakers } from "./strategySuspension.service.js";
 import { SHADOW_STATES, type BreakerTrip } from "./circuitBreaker.js";
@@ -1681,7 +1682,7 @@ async function runAutoPilotPassUntracked(now = Date.now()): Promise<{ bought: nu
   if (!env.autoPilot.enabled || running || !isIndianMarketOpen(new Date(now))) return { bought: 0, closed: 0, users: 0 };
   running = true;
   try {
-    const canBuy = getSafeModePolicy(now).allowReady;
+    const canBuy = getSafeModePolicy(now).allowReady && activeWorldShock(now) === null; // exits still run
     const users = await userRepository.findAutoPilotUsers();
     const ctx: PassContext = { holders: await accountsPerSymbol(users), marketTrend: liveTrend("NIFTY", now), trends: new Map(), indicatorScores: new Map(), momentumCloses: new Map(), indicatorReads: new Map() };
     if (env.autoPilot.circuitBreakers !== "OFF") {

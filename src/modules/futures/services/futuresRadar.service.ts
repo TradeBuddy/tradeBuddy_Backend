@@ -16,6 +16,7 @@ import { breadthOf, marketRegime, marketToday, marketTurned, marketTrendOf, mark
 import { gapProfile } from "../calculations/expectancy.js";
 import { rankOpportunities } from "../calculations/opportunityRank.js";
 import { aiReview, headlinesFor, type AiReviewDto } from "../../../services/aiSignalReview.service.js";
+import { activeWorldShock, shockText, type WorldShock } from "../../../services/worldNews.service.js";
 import { getRecentNews } from "../../../services/news.service.js";
 import { vixChange5d as vixChange5dOf, type CalendarEvent } from "../calculations/contextFilters.js";
 import { optionsContextFor, vixContext } from "./futuresOptionsContext.service.js";
@@ -211,6 +212,21 @@ export function applyAiReview(p: FuturesPrediction, review: AiReviewDto): Future
   };
 }
 
+/** A new world-news shock: Ready -> Watch until the hold ends. Everything else is left as it is. */
+export function applyWorldNews(p: FuturesPrediction, shock: WorldShock | null): FuturesPrediction {
+  const c = p.classification;
+  if (!shock || c.status !== "READY") return p;
+  const code = "WORLD_NEWS" as const;
+  const message = shockText(shock);
+  const item = { key: "worldNews", label: "No big world news just now", group: "RISK" as const, passed: false, detail: message };
+  return {
+    ...p, signal: FuturesSignal.NO_TRADE, positionDirection: null, status: "WATCH",
+    rejectionReasons: [message, ...p.rejectionReasons],
+    readiness: p.readiness ? recountReadiness({ ...p.readiness, items: [...p.readiness.items, item], nextStep: message }) : p.readiness,
+    classification: { ...c, status: "WATCH", reasonCodes: [code, ...c.reasonCodes.filter((x) => x !== "TODAY_IN_PROFIT" && x !== "ALL_CHECKS_PASSED")], reasons: [{ code, message }, ...c.reasons] },
+  };
+}
+
 /** Spec §6: contract intelligence from one quote snapshot (spot and futures from the same poll). */
 export function contractInfoOf(q: FuturesQuoteDto, tradable: boolean, rolloverPct: number | null, now: number): ContractInfo {
   const metadataIssue = !(Number.isInteger(q.lotSize) && q.lotSize > 0) ? `invalid lot size ${q.lotSize}` : !(q.tickSize > 0) ? `invalid tick size ${q.tickSize}` : null;
@@ -399,7 +415,7 @@ export async function runRadarOnce(now = Date.now()): Promise<void> {
           coverageOk: (prediction.technicalScore.coverage ?? 100) >= cfg.scoringPolicy.minimumCoverage,
         });
         prediction.contractInfo = contractInfoOf(quote, session.tradable, rolloverPct, now);
-        next.set(`${underlying}:${profile}`, applyStability(`${underlying}:${profile}`, aiChecked(sessionAware(prediction, profile, signalCfg, now), now), cfg, now));
+        next.set(`${underlying}:${profile}`, applyStability(`${underlying}:${profile}`, applyWorldNews(aiChecked(sessionAware(prediction, profile, signalCfg, now), now), activeWorldShock(now)), cfg, now));
       }
       } catch (error) {
         failed++;

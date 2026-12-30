@@ -4,6 +4,7 @@ import { logger } from "../utils/logger.js";
 import { getAiSettings, onAiSettingsChanged, type AiSettings } from "./aiSettings.service.js";
 import { generateLlmResponse, LlmRequestError } from "./llmProvider.service.js";
 import { getRecentNews, type NewsItem } from "./news.service.js";
+import { recentWorldShocks } from "./worldNews.service.js";
 import { enforceSafeLanguage } from "./radarOutput.js";
 
 /**
@@ -43,8 +44,11 @@ const HOUR = 3_600_000;
 /** Exchange filings that say nothing about price - low-cost models read trouble into them, and each would cost a check. */
 const ROUTINE_FILING = /loss of (share )?certificate|duplicate share certificate|trading window|newspaper (publication|advertisement)|(analyst|investor)s?\b.*\b(meet|call)|compliance certificate|regulation 74/i;
 
+/** Confirmed world shocks count as headlines for every symbol. */
+const worldHeadlines = (now: number): NewsItem[] => recentWorldShocks(now).slice(0, 2).map((s) => ({ title: `World: ${s.title}`, link: s.link, publishedAt: s.confirmedAt, source: s.source, symbols: [], seenAt: s.confirmedAt }));
+
 /** The last 24 hours' headlines worth asking about, newest first. */
-export function headlinesFor(symbol: string, now = Date.now(), news: NewsItem[] = getRecentNews(symbol)): Array<{ title: string; at: string; seenAt: string }> {
+export function headlinesFor(symbol: string, now = Date.now(), news: NewsItem[] = [...worldHeadlines(now), ...getRecentNews(symbol)]): Array<{ title: string; at: string; seenAt: string }> {
   return news
     .map((n) => ({ title: n.title, at: n.publishedAt ?? n.seenAt, seenAt: n.seenAt }))
     .filter((n) => now - Date.parse(n.at) <= 24 * HOUR && !ROUTINE_FILING.test(n.title))

@@ -33,6 +33,7 @@ import { getSectorRead } from "./sector.service.js";
 import { keyForUnderlyingSymbol, setKnownLevels } from "./instrumentRegistry.js";
 import { aiReview, headlinesFor } from "./aiSignalReview.service.js";
 import { getActiveNews, getRecentNews } from "./news.service.js";
+import { activeWorldShock, shockText } from "./worldNews.service.js";
 import { isCandidate, liveDirectionTracker } from "./directionTracker.service.js";
 import { assessSignals, opportunityQuality, radarDecision, type RejectionCategory, type SignalAssessmentDto } from "./signalAssessment.service.js";
 import { computePayoff, computeStressTest, estimateTransactionCost, evaluatePnLAtPrice, type StressTestDto } from "./payoff.service.js";
@@ -646,7 +647,9 @@ export async function findOpportunity(
     );
     // A just-published announcement about this symbol pauses it the same way (PAUSE -> REVALIDATE -> UPDATE).
     const activeNews = getActiveNews(underlyingSymbol, now.getTime());
-    if (activeEvent) signals = await assess({ name: activeEvent.name, riskLevel: activeEvent.riskLevel });
+    const worldShock = activeWorldShock(now.getTime());
+    if (worldShock) signals = await assess({ name: shockText(worldShock), riskLevel: "NEWS" });
+    else if (activeEvent) signals = await assess({ name: activeEvent.name, riskLevel: activeEvent.riskLevel });
     else if (activeNews) signals = await assess({ name: `News: ${activeNews.title}`, riskLevel: "NEWS" });
 
     // Market state (§§4-24): regime, direction, volatility, structure - from many components.
